@@ -7,7 +7,6 @@ from pathlib import Path
 import random
 import numpy as np
 import torch
-from dataclasses import dataclass
 from typing import Any, NamedTuple, Protocol, runtime_checkable
 from .world_model import model_context
 import copy
@@ -540,23 +539,6 @@ def kinematic_com(env, task):
         if name in task.kinematics.names:
             com[:, task.kinematics.names.index(name)] = actual[:, i, :3]
     return com
-
-
-@dataclass(frozen=True)
-class StateSchema:
-    joints: int
-    bodies: int
-    contact_history: int
-    quaternion: str = "xyzw"
-    velocity_frame: str = "world"
-    force_frame: str = "world"
-    position_units: str = "m"
-    angle_units: str = "rad"
-    force_units: str = "N"
-
-    @property
-    def dimension(self) -> int:
-        return 13 + 2 * self.joints
 
 
 def physical_state(env: Any) -> torch.Tensor:

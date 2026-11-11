@@ -17,16 +17,4 @@ case "${1:-}" in
     ;;
 esac
 python_bin="$SUPER_DIR/.venv/bin/python"
-if [[ "$module" == "tools.evaluate" ]]; then
-  for argument in "$@"; do
-    if [[ "$argument" == "--visualize" ]]; then
-      python_bin="$REPO_DIR/.venv-mjviser/bin/python"
-      if [[ ! -x "$python_bin" ]]; then
-        echo "mjviser visualization requires the existing .venv-mjviser environment" >&2
-        exit 1
-      fi
-      break
-    fi
-  done
-fi
 exec "$python_bin" -u -m "wbt_training.supermimic.$module" "$@"

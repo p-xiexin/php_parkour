@@ -9,6 +9,14 @@ import time
 import torch
 
 
+VIEWER_MIGRATION = (
+    "--visualize has moved to the unified PPO/SuperMimic viewer. "
+    "Run .venv-mjviser/bin/python scripts/view_ppo_world_ghosts.py "
+    "--run <complete-run-directory> --output <viewer-output> "
+    "--host 0.0.0.0 --port 8080; choose PPO or SuperMimic in its policy selector."
+)
+
+
 def physical_collision_frames(force_history, body_indices, threshold=1.):
     """Original PHP collision diagnostic, independent of the training reward."""
     if force_history.ndim != 4 or force_history.shape[-1] != 3:
@@ -737,14 +745,15 @@ def evaluate_native_corpus(args, first, assets):
 
 
 def evaluate_mujoco(args):
-    """Headless native clip check or an interactive mjviser session."""
+    """Headless native clip or corpus evaluation; the unified viewer is separate."""
+    if getattr(args,"visualize",False):
+        raise ValueError(VIEWER_MIGRATION)
     torch.set_num_threads(1)
-    if not args.visualize:
-        identity=evaluation_identity(args.checkpoint)
-        verify_output_identity(args.output, "mujoco-corpus.json" if args.all_cases else "mujoco-evaluation.json", args.checkpoint, identity=identity)
-        if args.all_cases:
-            for previous in args.output.glob("case-*/mujoco-evaluation.json"):
-                verify_output_identity(previous.parent, previous.name, args.checkpoint, identity=identity)
+    identity=evaluation_identity(args.checkpoint)
+    verify_output_identity(args.output, "mujoco-corpus.json" if args.all_cases else "mujoco-evaluation.json", args.checkpoint, identity=identity)
+    if args.all_cases:
+        for previous in args.output.glob("case-*/mujoco-evaluation.json"):
+            verify_output_identity(previous.parent, previous.name, args.checkpoint, identity=identity)
     assets={}
     folder=args.output/"case-0000" if args.all_cases else args.output
     runtime=MujocoTeacher(args.checkpoint,args.case,folder,allow_intermediate=args.allow_intermediate,shared_assets=assets)
@@ -752,50 +761,8 @@ def evaluate_mujoco(args):
         raise ValueError("Teacher selection does not match the checkpoint task")
     if args.all_cases:
         return evaluate_native_corpus(args,runtime,assets)
-    if not args.visualize:
-        report=run_native_clip(runtime,max_steps=args.max_steps,allow_intermediate=args.allow_intermediate)
-        print("MUJOCO_CLIP_RESULT",json.dumps(report),flush=True)
-        return
-    import viser
-    from mjviser import ViserMujocoScene
-    import queue
-    server=viser.ViserServer(host=args.host,port=args.port,label=f"SuperMimic teacher: {args.teacher}")
-    # Keep the original collidable green geoms in the optional debug group.
-    # This is below the headless return and does not affect corpus physics.
-    model=runtime.model
-    robot_collision=(model.geom_group!=2)&((model.geom_contype!=0)|(model.geom_conaffinity!=0))
-    model.geom_group[robot_collision]=3
-    scene=ViserMujocoScene(server,runtime.model,num_envs=1)
-    scene.camera_tracking_enabled=False
-    runtime.model.stat.center[:]=runtime.data.xpos[runtime.body_ids[0]]
-    scene.create_visualization_gui(camera_distance=3.)
-    commands=queue.Queue()
-    start=server.gui.add_button("启动 / 暂停策略")
-    reset=server.gui.add_button("重置到参考起点")
-    start.on_click(lambda _:commands.put("toggle"))
-    reset.on_click(lambda _:commands.put("reset"))
-    status=server.gui.add_markdown("已暂停；教师跟随所选参考片段。")
-    running=False;deadline=time.monotonic();last_status=0.
-    print("MUJOCO_MJVISER_READY",json.dumps({"host":args.host,"port":args.port,**runtime.mapping_report}),flush=True)
-    try:
-        while True:
-            while not commands.empty():
-                cmd=commands.get_nowait()
-                if cmd=="toggle": running=not running
-                elif cmd=="reset": runtime.reset();running=False
-            if running and not runtime.step(): running=False
-            scene.update_from_mjdata(runtime.data)
-            now=time.monotonic()
-            if now-last_status>.5:
-                result=runtime.status();result["running"]=running
-                status.content="片段完成不等于姿态质量合格；动作质量误差单独记录。\n\n```json\n"+json.dumps(result,ensure_ascii=False,indent=2)+"\n```"
-                (args.output/"status.json").write_text(json.dumps(result,indent=2)+"\n")
-                last_status=now
-            deadline+=runtime.control_dt
-            time.sleep(max(0.,deadline-time.monotonic()))
-            if time.monotonic()-deadline>.2: deadline=time.monotonic()
-    finally:
-        server.stop()
+    report=run_native_clip(runtime,max_steps=args.max_steps,allow_intermediate=args.allow_intermediate)
+    print("MUJOCO_CLIP_RESULT",json.dumps(report),flush=True)
 
 
 def main():
@@ -820,18 +787,21 @@ def main():
     parser.add_argument("--all-cases",action="store_true",help="Evaluate every native MuJoCo clip/layout on CPU")
     parser.add_argument("--max-steps",type=int,default=0,help="Engineering-only native MuJoCo limit")
     parser.add_argument("--allow-intermediate",action="store_true",help="Engineering only: permit incomplete teacher weights")
-    parser.add_argument("--visualize",action="store_true")
-    parser.add_argument("--host",default="0.0.0.0")
-    parser.add_argument("--port",type=int,default=8080)
+    parser.add_argument("--visualize",action="store_true",
+        help="Deprecated: use scripts/view_ppo_world_ghosts.py for interactive visualization")
+    parser.add_argument("--host",default="0.0.0.0",help=argparse.SUPPRESS)
+    parser.add_argument("--port",type=int,default=8080,help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.visualize:
+        parser.error(VIEWER_MIGRATION)
     if args.simulator=="mujoco":
-        if args.all_cases and (args.visualize or args.case!=0):
+        if args.all_cases and args.case!=0:
             parser.error("--all-cases requires headless evaluation from case zero")
         if args.max_cases is not None and not args.all_cases:
             parser.error("Native --max-cases requires --all-cases")
         evaluate_mujoco(args)
         return
-    if args.visualize or args.allow_intermediate or args.max_steps or args.all_cases:
+    if args.allow_intermediate or args.max_steps or args.all_cases:
         parser.error("MuJoCo-specific flags require --simulator mujoco")
     verify_output_identity(args.output, "evaluation.json", args.checkpoint)
     from ..environment import make_config, attach_context

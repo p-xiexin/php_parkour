@@ -125,13 +125,10 @@ def environment_state(env):
         "solver_note": "PhysX contact/solver caches are not portable; logical state is saved, not bitwise physics continuation"}
 
 
-def save_training(path, ppo, learner, wm_optimizer, replay, counters, config, *, snapshot_replay=True, reference_replay=None):
+def save_training(path, ppo, learner, wm_optimizer, replay, counters, config, *, snapshot_replay=True):
     replay_path = Path(path).with_name("replay.pt")
     if snapshot_replay:
         atomic_save(replay.state_dict(), replay_path)
-    reference_path = Path(path).with_name("reference-replay.pt")
-    if reference_replay is not None and reference_replay.size:
-        atomic_save(reference_replay.state_dict(), reference_path)
     payload = {"format": TRAINING_FORMAT,
         "world_interface": getattr(ppo.env, "_supermimic_world_interface", None),
         "actor": learner.actor.state_dict(), "critic": learner.critic.state_dict(),
@@ -143,7 +140,6 @@ def save_training(path, ppo, learner, wm_optimizer, replay, counters, config, *,
         "environment": environment_state(ppo.env), "counters": counters,
         "options": dataclasses.asdict(learner.options), "experiment_config": config.to_serializable_dict(),
         "replay_snapshot": str(replay_path.resolve()) if snapshot_replay else None,
-        "reference_replay_snapshot": str(reference_path.resolve()) if reference_replay is not None and reference_replay.size else None,
         "replay_size": replay.size, "resume_without_replay": "explicit re-warm required, not strict continuation"}
     atomic_save(payload, path)
 
@@ -176,7 +172,7 @@ def initialize_world_model(path, model, expected_interface):
         "world_optimizer_reinitialized": True}
 
 
-def restore_training(path, ppo, learner, wm_optimizer, replay, *, restore_replay=True, reference_replay=None):
+def restore_training(path, ppo, learner, wm_optimizer, replay, *, restore_replay=True):
     # Keep Adam's non-capturable step counters on CPU. load_state_dict moves
     # parameter moments to their owning device; mapping the whole payload to
     # CUDA would turn each optimizer step counter read into a GPU sync.
@@ -200,11 +196,6 @@ def restore_training(path, ppo, learner, wm_optimizer, replay, *, restore_replay
     if restore_replay and replay_path and Path(replay_path).is_file():
         replay.load_state_dict(torch.load(replay_path, map_location="cpu", weights_only=False))
         resumed_replay = True
-    reference_restored = False
-    reference_path = payload.get("reference_replay_snapshot")
-    if restore_replay and reference_replay is not None and reference_path and Path(reference_path).is_file():
-        reference_replay.load_state_dict(torch.load(reference_path, map_location="cpu", weights_only=False))
-        reference_restored = True
     env, state = ppo.env, payload["environment"]
     sim = env.simulator
     physical = state["physical_context"]
@@ -263,7 +254,6 @@ def restore_training(path, ppo, learner, wm_optimizer, replay, *, restore_replay
         env.obs_buf_dict[key].copy_(value.to(env.device))
     restore_rng(payload["rng"])
     return payload["counters"], {"replay_restored": resumed_replay,
-        "reference_replay_restored": reference_restored,
         "requires_rewarm": not resumed_replay,
         "physics_continuation": "logical state restored; PhysX solver/contact caches rebuilt, not bitwise"}
 
@@ -283,6 +273,5 @@ def teacher_checkpoint(path, ppo, learner, config, iteration, infos):
         "actor_obs_normalizer_state_dict": None, "critic_obs_normalizer_state_dict": None,
         "iter": iteration, "iteration": iteration, "infos": infos,
         "experiment_config": config.to_serializable_dict(),
-        "training_method": "PHP SuperMimic; no PPO surrogate updates",
-        "compatibility_snapshot": True}
+        "training_method": "PHP SuperMimic; no PPO surrogate updates"}
     atomic_save(payload, path)

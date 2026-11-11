@@ -9,14 +9,22 @@ training recipe are not a complete reproduction of that repository.
 
 The public upstream `last.pt` contains policy weights only. Its world model is
 not available in that artifact: dynamics, actor and critic start fresh here.
-Earlier runs in `work/teachers`, `teachers-v2` and `teachers-v3` remain preserved;
-they failed the posture/climbing acceptance review.
+Earlier v1–v4 experiments retain their configuration, logs and reports; their
+large weights, replay snapshots and duplicate assets have been removed. The
+v1–v3 runs failed the posture/climbing acceptance review.
+
+The completed low-climb result reviewed by the user used **32,000 update groups**
+and is preserved at `work/teachers-v5-reference-world-32000/low-climb-76/`.
+This result and all PPO teacher/student weights are retained during cleanup.
+The v5 16k run remains a comparison archive with its actor, world model, final
+checkpoint and assets. Its replay snapshot was removed, so it is not a complete
+resume bundle and cannot provide strict training continuation.
 
 ## Runtime and configuration
 
 There are eight runtime modules: `train.py`, `learner.py`, `world_model.py`,
 `environment.py`, `geometry.py`, `replay.py`, `checkpoint.py`, `acceleration.py`.
-`run.sh` is the single launcher and `configs/teachers.json` supplies defaults.
+`run.sh` is the training/tool launcher and `configs/teachers.json` supplies defaults.
 Development tools remain in `tools/`; retained reference sources are test or
 provenance material and are never imported by production.
 
@@ -27,13 +35,21 @@ not install dependencies into the shared environment. Logs and models are local.
 ```bash
 bash wbt_training/supermimic/run.sh --dump-config
 
-# Current requested experiment: only low-climb, full 16,000 update groups.
-bash wbt_training/supermimic/run.sh --teacher low-climb-76
-
-# Resume explicitly; old world-model formats cannot initialize this run.
+# A new run uses the unchanged 16,000-group default and its own output directory.
 bash wbt_training/supermimic/run.sh --teacher low-climb-76 \
-  --resume wbt_training/supermimic/work/teachers-v5-reference-world/low-climb-76/last.pt
+  --output wbt_training/supermimic/work/new-runs/low-climb-76
+
+# Continue the completed 32k checkpoint to 48k in a NEW directory, preserving 32k.
+bash wbt_training/supermimic/run.sh --teacher low-climb-76 \
+  --iterations 48000 \
+  --resume wbt_training/supermimic/work/teachers-v5-reference-world-32000/low-climb-76/last.pt \
+  --output wbt_training/supermimic/work/continued-runs/low-climb-76-48000
 ```
+
+`--iterations` is the total target, not an additional number of groups. Resuming
+the completed 32k checkpoint with the 16k default does not continue training;
+choose an explicit target greater than 32,000. Old world-model formats cannot
+initialize the current model.
 
 Defaults retain 4096 environments, model batch 2048, policy batch 4096, 8-step
 model supervision, 32-step imagination, ten model updates per group, UTD 0.4,
@@ -114,8 +130,9 @@ A later teacher may reuse only compatible dynamics/termination parameters; its
 actor, critic and model optimizer start fresh. PhysX solver caches are not
 portable, so restoration is logical rather than bitwise physical replay.
 
-Independent tests compare fixed upstream StateSpec/DynamicsMLP source values,
-state errors and state/action/context/terrain derivatives after the adapters.
+Independent tests execute the pinned complete upstream WorldModel and its
+original state/BCE loss, comparing state values, termination logits and
+state/action/context/terrain derivatives after the adapters.
 These numerical checks and short engineering probes do not certify RL quality.
 Acceptance requires the full training budget and complete real trajectories.
 
@@ -123,8 +140,8 @@ Acceptance requires the full training budget and complete real trajectories.
 wbt_training/supermimic/.venv/bin/python -m pytest wbt_training/supermimic/tests -q
 
 bash wbt_training/supermimic/run.sh audit world \
-  --run wbt_training/supermimic/work/teachers-v5-reference-world/low-climb-76 \
-  --output wbt_training/supermimic/work/acceptance-v5-reference-world/low-climb-76/world.json
+  --run wbt_training/supermimic/work/teachers-v5-reference-world-32000/low-climb-76 \
+  --output wbt_training/supermimic/work/new-review-32000/world.json
 
 bash wbt_training/supermimic/run.sh evaluate --teacher low-climb-76 \
   --checkpoint /path/to/teacher.pt --output /path/to/new/isaac-report
@@ -133,10 +150,16 @@ bash wbt_training/supermimic/run.sh evaluate --simulator mujoco --all-cases \
   --teacher low-climb-76 --checkpoint /path/to/teacher.pt \
   --output /path/to/new/mujoco-report
 
-bash wbt_training/supermimic/run.sh evaluate --simulator mujoco --visualize \
-  --teacher low-climb-76 --checkpoint /path/to/teacher.pt --case 0 \
-  --output /path/to/new/viewer --host 0.0.0.0 --port 8080
+.venv-mjviser/bin/python scripts/view_ppo_world_ghosts.py \
+  --run wbt_training/supermimic/work/teachers-v5-reference-world-32000/low-climb-76 \
+  --policy SuperMimic --case 0 --output /path/to/new/viewer \
+  --host 0.0.0.0 --port 8080
 ```
+
+The single teacher comparison viewer switches between PPO and SuperMimic and
+shows blue reference poses alongside orange world-model forecasts. Headless
+evaluation remains in `tools/evaluate.py`; its old `--visualize` flag now prints
+a migration error instead of starting a second viewer implementation.
 
 Each full low-climb evaluation covers 40 source clips × 10 original variants.
 Reports include completion, reference tracking, joint/posture errors and actual
@@ -146,3 +169,7 @@ Source, revision, Apache/MIT licenses and retained exact upstream core files are
 in `reference/yhx1203-supermimic-parkour/`. Earlier algorithm references and their
 licenses remain in `reference/` for attribution. Runtime imports do not depend
 on any reference checkout.
+
+The earlier implementation proposal is archived at
+[`docs/archive/php_supermimic_implementation_plan.md`](../../docs/archive/php_supermimic_implementation_plan.md).
+It records superseded design choices and is not the current training specification.

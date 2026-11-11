@@ -30,7 +30,7 @@ from wbt_training.supermimic.checkpoint import validate_world_payload
 
 GHOST_STEPS = tuple(range(4, 33, 4))
 POLICY_NAMES = ('SuperMimic', 'PPO')
-DEFAULT_RUN = REPO / 'wbt_training/supermimic/work/teachers-v5-reference-world/low-climb-76'
+DEFAULT_RUN = REPO / 'wbt_training/supermimic/work/teachers-v5-reference-world-32000/low-climb-76'
 DEFAULT_PPO = REPO / 'logs/embodied-full/artifacts/teacher-low-climb-76/WBT-Holosoma/20261027_053926-embodied-teacher-low-climb-76-locomotion/model_19999.pt'
 
 
