@@ -155,48 +155,6 @@ class BoxTerrain(nn.Module):
             valid[i,:len(value)] = True
         return cls(table, frame_layout, valid=valid)
 
-    @classmethod
-    def from_pieces(cls, pieces, piece_layout, frame_layout, *, max_boxes, tolerance=1e-4):
-        """Strict box fitting only; explicitly omit the separate ground plane.
-
-        Every supplied piece must be a real box and have a caller-provided
-        case ID. No AABB substitution, component dropping or nearest-layout
-        association is performed. PHP's old vertex-noised pieces must fail.
-        """
-        if len(pieces) != len(piece_layout):
-            raise ValueError("Each obstacle piece needs an explicit layout ID")
-        mapping = torch.as_tensor(frame_layout)
-        count = int(mapping.max())+1
-        cases = [[] for _ in range(count)]
-        for piece,layout in zip(pieces,piece_layout):
-            if not isinstance(layout,int) or not 0 <= layout < count:
-                raise ValueError("Invalid explicit piece layout")
-            cases[layout].append(exact_oriented_box(piece.vertices,piece.faces,tolerance=tolerance))
-        cases = [torch.tensor(case).reshape(-1,10) for case in cases]
-        return cls.from_cases(cases,frame_layout,max_boxes=max_boxes,quaternion="xyzw")
-
-
-def exact_oriented_box(vertices, faces, *, tolerance=1e-4):
-    """Return an OBB only if the supplied mesh itself is that closed box."""
-    import numpy as np
-    import trimesh
-    mesh = trimesh.Trimesh(vertices=np.asarray(vertices,dtype=np.float64), faces=np.asarray(faces), process=True)
-    if not mesh.is_watertight or not mesh.is_winding_consistent:
-        raise ValueError("Obstacle is not a closed consistently oriented box")
-    primitive = mesh.bounding_box_oriented.primitive
-    transform, dimensions = primitive.transform, primitive.extents
-    local = (mesh.vertices-transform[:3,3]) @ transform[:3,:3]
-    half = dimensions/2
-    if np.any(dimensions <= tolerance) or np.max(np.abs(np.abs(local)-half)) > tolerance:
-        raise ValueError("Obstacle is not an exact oriented box; vertex-noised/non-box geometry is unsupported")
-    triangles = local[mesh.faces]
-    on_face = np.isclose(triangles, half, atol=tolerance, rtol=0).all(1) | np.isclose(triangles, -half, atol=tolerance, rtol=0).all(1)
-    if not on_face.any(-1).all() or not np.isclose(abs(mesh.volume),np.prod(dimensions),rtol=1e-5,atol=tolerance**3):
-        raise ValueError("Obstacle mesh faces do not form an exact box surface")
-    quat = trimesh.transformations.quaternion_from_matrix(transform)
-    return np.concatenate((transform[:3,3],quat[[1,2,3,0]],dimensions)).tolist()
-
-
 def make_box_mesh(boxes, valid=None, *, ground_bounds=None, ground_z=0., ground_thickness=.1):
     """Build the exact same OBBs used by the model, without vertex/yaw noise.
 

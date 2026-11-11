@@ -4,9 +4,9 @@ import pytest
 from wbt_training.supermimic.replay import OnlineReplay
 
 
-def filled_replay(immutable_fields=()):
+def filled_replay(immutable_fields=(),ticks=12):
     replay = OnlineReplay(8, 6, immutable_fields=immutable_fields)
-    for tick in range(12):
+    for tick in range(ticks):
         state = torch.zeros(6, 71)
         state[:, 6] = 1
         state[:, 0] = tick
@@ -37,10 +37,9 @@ def test_ring_chronology_sequences_and_heldout_partition():
 
 def test_imagination_rejects_reference_boundary_and_restores_replay():
     replay = filled_replay()
-    ends = torch.zeros(30, dtype=torch.bool)
-    ends[11] = True
     sample = replay.sample(128, 4, partition="all", imagination=True,
-        motion_ends=ends, max_episode_steps=40, device="cpu")
+        valid_imagination_start=lambda frame,horizon:frame+horizon<11,
+        max_episode_steps=40, device="cpu")
     assert (sample["current/frame"]+4 < 11).all()
     restored = OnlineReplay(8, 6)
     restored.load_state_dict(replay.state_dict())
@@ -81,7 +80,7 @@ def test_masked_start_cache_reused_then_invalidated_on_collection_and_restore():
     assert not replay._masked_start_cache
 
 
-def test_immutable_context_is_lossless_across_ring_sampling_save_restore_and_dense_import(tmp_path):
+def test_immutable_context_is_lossless_across_ring_sampling_save_restore(tmp_path):
     immutable = ("current/context", "next/context")
     dense = filled_replay()
     replay = filled_replay(immutable)
@@ -102,13 +101,56 @@ def test_immutable_context_is_lossless_across_ring_sampling_save_restore_and_den
     assert restored.bytes == replay.bytes
     for key in replay.fields:
         torch.testing.assert_close(restored.fields[key], replay.fields[key], rtol=0, atol=0)
-    old = dense.state_dict()
-    old.pop("immutable_fields")
-    imported = OnlineReplay(8, 6, immutable_fields=immutable)
-    imported.load_state_dict(old)
-    assert imported.bytes == replay.bytes
     changed = {k.removeprefix("current/"): v[0].clone() for k,v in replay.fields.items() if k.startswith("current/")}
     following = {k.removeprefix("next/"): v[0].clone() for k,v in replay.fields.items() if k.startswith("next/")}
     changed["context"][0, 0] += 1
     with pytest.raises(FloatingPointError, match="Immutable replay field changed"):
         replay.append(changed, following, torch.zeros(6,4), torch.zeros(6,5), torch.zeros(6,2))
+
+
+@pytest.mark.parametrize("immutable",[(),("current/context","next/context")])
+@pytest.mark.parametrize("ticks",[0,3,12])
+def test_current_empty_partial_and_wrapped_replay_roundtrip_preserves_schema_and_rng(immutable,ticks):
+    source=filled_replay(immutable,ticks=ticks)
+    restored=filled_replay()
+    before=torch.get_rng_state().clone()
+    restored.load_state_dict(source.state_dict())
+    assert torch.equal(torch.get_rng_state(),before)
+    assert (restored.size,restored.cursor)==(source.size,source.cursor)
+    assert restored.immutable_fields==source.immutable_fields
+    assert restored.fields.keys()==source.fields.keys()
+    for name,value in source.fields.items():
+        torch.testing.assert_close(restored.fields[name][source.order()],value[source.order()],atol=0,rtol=0)
+    if not ticks:
+        assert not restored.fields and not restored._immutable_bases
+
+
+def test_current_dense_schema_is_not_implicitly_converted_to_immutable_storage():
+    dense=filled_replay()
+    restored=OnlineReplay(8,6,immutable_fields=("current/context","next/context"))
+    restored.load_state_dict(dense.state_dict())
+    assert not restored.immutable_fields
+    assert restored.fields["current/context"].stride(0)>0
+    assert restored.bytes==dense.bytes
+    for name,value in dense.fields.items():
+        torch.testing.assert_close(restored.fields[name],value,atol=0,rtol=0)
+
+
+@pytest.mark.parametrize("legacy",["missing_schema","dense_immutable"])
+def test_legacy_immutable_formats_are_rejected_without_migrating_or_replacing_replay(legacy):
+    source=filled_replay(("current/context","next/context"))
+    saved=source.state_dict()
+    if legacy=="missing_schema":
+        saved.pop("immutable_fields")
+    else:
+        saved["fields"]={name:value.clone() for name,value in saved["fields"].items()}
+    restored=OnlineReplay(8,6)
+    with pytest.raises(ValueError,match="immutable_fields|broadcast time axis"):
+        restored.load_state_dict(saved)
+    assert not restored.size and not restored.fields
+
+
+def test_imagination_requires_the_task_boundary_callback():
+    replay=filled_replay()
+    with pytest.raises(ValueError,match="reference and timeout boundaries"):
+        replay.sample(4,4,imagination=True,max_episode_steps=40,device="cpu")

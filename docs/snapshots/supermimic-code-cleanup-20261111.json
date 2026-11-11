@@ -1,0 +1,156 @@
+{
+  "completed_at": "2026-11-11T13:43:47.826581+08:00",
+  "baseline_commit": "e084de5",
+  "scope": "Second authorized cleanup: unused code and legacy paths only; no training or artifact deletion.",
+  "removed": [
+    "Unused top-level state_delta/integrate helpers from the retired dynamics representation; the current ReferenceStateSpec integrator remains.",
+    "Unused inner WorldModel compilation and network/features/step aliases; callers use the canonical dynamics.mlp.net and inputs APIs; outer training compilation and BF16 remain.",
+    "Replay motion_ends fallback, old continuity reconstruction and implicit immutable-storage migration; current explicit dense and broadcast schemas remain supported.",
+    "Unused mesh-to-box fitting helpers; original paired PHP box preparation remains.",
+    "Ineffective layout_seed/from_preset parameters and duplicate TrainingSchedule metadata; real prefill/warmup controls remain."
+  ],
+  "effective_training_configuration_unchanged": true,
+  "removed_ineffective_config_field": {
+    "layout_seed": 400
+  },
+  "learner_checkpoint_and_viewer_source_unchanged": true,
+  "world_model_numeric_comparison": {
+    "purpose": "Frozen32k complete WorldModel pre/post dead-code cleanup CPU regression; no training, optimizer or simulator execution",
+    "baseline_source_revision": "e084de5",
+    "checkpoint_run": "wbt_training/supermimic/work/teachers-v5-reference-world-32000/low-climb-76",
+    "checkpoint_iteration": 32000,
+    "model_format": 11,
+    "batch": 8,
+    "state_dict_key_order_identical": true,
+    "state_dict_all_values_bitwise_identical": true,
+    "state_dict_sha256": "481e08f8b0247ed92d7fa37a97404eaa948530f7e056dd3c0439e1dc50d4674e",
+    "predicted_state_max_abs": 0.0,
+    "termination_logits_max_abs": 0.0,
+    "state_error_plus_bce_loss_abs": 0.0,
+    "input_gradient_max_abs": {
+      "physical_state": 0.0,
+      "PD_target": 0.0,
+      "context": 0.0
+    },
+    "parameter_gradient_max_abs": 0.0,
+    "parameter_gradients_checked": 14,
+    "bitwise_equal_outputs_and_gradients": true,
+    "scope": "Real saved states/context/PD targets/exactboxfeatures; three-error fixture and alternating BCE labels check numeric invariance, not RL/task quality",
+    "checkpoint_modified": false,
+    "algorithm_or_state_dict_changed": false,
+    "gpu_used": false,
+    "tests": "54 passed in targeted model/replay/source/geometry/transfer suites"
+  },
+  "replay_numeric_comparison": {
+    "baseline": "e084de5",
+    "evidence": "Recorded from the completed CPU comparison; not rerun when writing this report.",
+    "artifact": "wbt_training/supermimic/work/teachers-v5-reference-world-32000/low-climb-76/replay.pt",
+    "artifact_iteration": 32000,
+    "loading": {
+      "map_location": "cpu",
+      "weights_only": true,
+      "mmap": true
+    },
+    "capacity_ticks": 64,
+    "size_ticks": 64,
+    "cursor": 0,
+    "field_count": 73,
+    "storage_bytes": 4336140288,
+    "header_field_names_and_storage_bytes_equal": true,
+    "full_tensor_and_stride_equality_checked": [
+      "current/context",
+      "next/context",
+      "current/continuous_from_previous"
+    ],
+    "sampling_seed": 1907,
+    "comparisons": [
+      {
+        "sampler": "sample",
+        "purpose": "complete validation windows",
+        "partition": "validation",
+        "batch_size": 64,
+        "horizon": 8,
+        "imagination": false,
+        "returned_field_count": 7,
+        "all_returned_tensors_torch_equal": true,
+        "rng_state_torch_equal": true
+      },
+      {
+        "sampler": "sample",
+        "purpose": "imagined policy seeds using the task reference-boundary callback",
+        "partition": "all",
+        "batch_size": 64,
+        "horizon": 32,
+        "imagination": true,
+        "max_episode_steps": 500,
+        "returned_field_count": 7,
+        "all_returned_tensors_torch_equal": true,
+        "rng_state_torch_equal": true
+      },
+      {
+        "sampler": "sample_masked",
+        "purpose": "masked world-model training windows",
+        "partition": "train",
+        "batch_size": 64,
+        "horizon": 8,
+        "imagination": false,
+        "returned_field_count": 8,
+        "all_returned_tensors_torch_equal": true,
+        "rng_state_torch_equal": true
+      }
+    ],
+    "gpu_used": false,
+    "training_or_simulation_run": false,
+    "artifacts_modified": false,
+    "result": "All three sampler outputs, including masks and environment indices where present, and resulting RNG states were bitwise identical."
+  },
+  "integrity": {
+    "verified_at": "2026-11-11T13:42:12.387843+08:00",
+    "complete_32000_files_sha256_and_metadata_verified": 19,
+    "ppo_student_files_metadata_verified": 634,
+    "completed_teacher_iteration": 32000,
+    "no_artifacts_modified": true
+  },
+  "validation": {
+    "pytest_command": "CUDA_VISIBLE_DEVICES='' wbt_training/supermimic/.venv/bin/python -m pytest wbt_training/supermimic/tests tests/test_ppo_world_ghost_viewer.py -q",
+    "pytest_result": "247 passed, 1 skipped in 3.96s",
+    "skipped": "CUDA-specific replay test; the full suite was deliberately run on CPU.",
+    "viewer_check_only": {
+      "sm": {
+        "ghosts": 8,
+        "future_states": 32,
+        "real_state_unchanged": true,
+        "policy": "SuperMimic",
+        "teacher_control_steps": 32,
+        "later_ghosts": 8,
+        "reference_ghosts": 8,
+        "later_reference_ghosts": 8,
+        "world_iteration": 32000,
+        "forecast_seconds": 0.0987325559835881
+      },
+      "ppo": {
+        "ghosts": 8,
+        "future_states": 32,
+        "real_state_unchanged": true,
+        "policy": "PPO",
+        "teacher_control_steps": 32,
+        "later_ghosts": 8,
+        "reference_ghosts": 8,
+        "later_reference_ghosts": 8,
+        "world_iteration": 32000,
+        "forecast_seconds": 0.09892753208987415
+      }
+    },
+    "live_viewer": {
+      "port": 8080,
+      "pid": 3582030,
+      "active": true,
+      "http_status": 200,
+      "restarted": false
+    },
+    "independent_review": "No missing production callers or algorithm/parameter changes found; actual 32000 replay metadata satisfies the strict current schema.",
+    "scope": "Engineering and numerical preservation checks only; no RL training or new full-trajectory performance evaluation."
+  },
+  "compatibility": "Legacy replay snapshots lacking recorded continuity/storage metadata are now rejected rather than migrated. The complete 32000 checkpoint and replay remain loadable.",
+  "retained": "Complete 32000 training artifacts, PPO teacher/student weights, current PHP/reference adapters, serial FK audit oracle, full outer compilation and audit/probe tools."
+}

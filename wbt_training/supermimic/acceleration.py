@@ -43,7 +43,7 @@ class StageTimer:
 
 
 def compile_training(learner, world_loss, *, bf16):
-    learner.model.enable_acceleration(compile_model=False, bf16=bf16)
+    learner.model.enable_acceleration(bf16=bf16)
     learner.enable_acceleration(compile_paths=True)
     return torch.compile(partial(world_loss, learner.model, learner.task),
         fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})

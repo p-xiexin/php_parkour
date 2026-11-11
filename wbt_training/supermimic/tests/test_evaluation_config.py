@@ -50,8 +50,8 @@ def test_isaac_evaluation_selects_and_forwards_one_frozen_configuration(monkeypa
     evaluate.main()
     args,kwargs=calls["construction"]
     assert args[0]=="frozen-teacher"
-    assert kwargs["registry"]=="frozen-registry" and kwargs["variants"]==3
-    assert kwargs["model_settings"]==config["world_model"]
+    assert kwargs=={"headless":True,"registry":"frozen-registry","variants":3,
+                    "model_settings":config["world_model"]}
     args,kwargs=calls["context"]
     assert args==(env,3)
     assert kwargs=={"reset_sampling":config["reset_sampling"],"gamma":.97,

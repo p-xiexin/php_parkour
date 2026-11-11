@@ -21,7 +21,6 @@
   "training": {
     "iterations": 16000,
     "seed": 42,
-    "layout_seed": 400,
     "num_envs": 4096,
     "model_batch": 2048,
     "policy_batch": 4096,

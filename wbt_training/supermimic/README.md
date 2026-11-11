@@ -130,6 +130,11 @@ A later teacher may reuse only compatible dynamics/termination parameters; its
 actor, critic and model optimizer start fresh. PhysX solver caches are not
 portable, so restoration is logical rather than bitwise physical replay.
 
+Replay restoration requires the recorded physical-continuity labels and explicit
+`immutable_fields` storage schema. The complete 32k replay satisfies this contract;
+legacy replay migration and boundary reconstruction have been removed. Dense
+storage with an explicit empty `immutable_fields` list remains supported.
+
 Independent tests execute the pinned complete upstream WorldModel and its
 original state/BCE loss, comparing state values, termination logits and
 state/action/context/terrain derivatives after the adapters.

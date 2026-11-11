@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import torch
 from .acceleration import require_finite
-import time
 from .world_model import model_context, select_fields
 
 
@@ -99,9 +98,9 @@ class OnlineReplay:
     def append(self, current, terminal, actor_obs, critic_obs, action):
         self._masked_start_cache.clear()
         values = {"current/"+k: v for k, v in current.items()
-                  if k not in {"contact_forces_history","contact_strengths"}}
+                  if k != "contact_forces_history"}
         values.update({"next/"+k: v for k, v in terminal.items()
-                       if k not in {"contact_forces_history","contact_strengths"}})
+                       if k != "contact_forces_history"})
         values.update({"actor_obs": actor_obs, "critic_obs": critic_obs, "policy_action": action})
         if self.size:
             previous = self.fields["next/state"][(self.cursor-1) % self.capacity]
@@ -135,7 +134,7 @@ class OnlineReplay:
         start = self.cursor if self.size == self.capacity else 0
         return (torch.arange(self.size, device=self.device)+start).remainder(self.capacity)
 
-    def sample(self, batch_size, horizon, *, partition="train", imagination=False, motion_ends=None,
+    def sample(self, batch_size, horizon, *, partition="train", imagination=False,
                max_episode_steps=None, device="cuda", keys=None, valid_imagination_start=None):
         order = self.order()
         get = lambda name: self.fields[name][order]
@@ -158,16 +157,9 @@ class OnlineReplay:
         if imagination:
             allowed = mask[t, e] & fresh[t, e]
             frame = get("current/frame")[t, e]
-            if (motion_ends is None and valid_imagination_start is None) or max_episode_steps is None:
+            if valid_imagination_start is None or max_episode_steps is None:
                 raise ValueError("Imagination requires reference and timeout boundaries")
-            if valid_imagination_start is not None:
-                allowed &= valid_imagination_start(frame, horizon)
-            else:
-                motion_ends = motion_ends.to(self.device)
-                for offset in range(horizon+1):
-                    index = frame+offset
-                    allowed &= index < len(motion_ends)
-                    allowed &= ~motion_ends[index.clamp_max(len(motion_ends)-1)]
+            allowed &= valid_imagination_start(frame, horizon)
             allowed &= get("current/episode_step")[t, e]+horizon < max_episode_steps
         else:
             allowed = torch.stack([mask[t+i, e] & fresh[t+i, e] for i in range(horizon)]).all(0)
@@ -231,22 +223,29 @@ class OnlineReplay:
                 "size": self.size, "fields": self.fields, "immutable_fields": sorted(self.immutable_fields)}
 
     def load_state_dict(self, state):
-        self._masked_start_cache.clear()
         if state["capacity"] != self.capacity or state["num_envs"] != self.num_envs:
             raise ValueError("Replay shape mismatch on resume")
+        if "immutable_fields" not in state:
+            raise ValueError("Replay checkpoint lacks its immutable_fields schema")
+        fields = state["fields"]
+        if state["size"]:
+            if CONTINUITY_FIELD not in fields:
+                raise ValueError("Replay checkpoint lacks recorded physical continuity")
+            continuity = fields[CONTINUITY_FIELD]
+            if continuity.dtype != torch.bool or continuity.shape != (self.capacity,self.num_envs):
+                raise ValueError("Replay checkpoint has invalid physical continuity labels")
+        immutable_fields = frozenset(state["immutable_fields"])
+        for name,value in fields.items():
+            if name in immutable_fields and (value.shape[:2] != (self.capacity,self.num_envs) or value.stride(0) != 0):
+                raise ValueError(f"Immutable replay field must use a broadcast time axis: {name}")
+        self._masked_start_cache.clear()
         self.cursor, self.size = state["cursor"], state["size"]
-        self.immutable_fields = frozenset(state.get("immutable_fields", self.immutable_fields))
+        self.immutable_fields = immutable_fields
         self.fields, self._immutable_bases = {}, {}
-        valid_slots = (torch.arange(self.size)+(self.cursor if self.size == self.capacity else 0)) % self.capacity
-        for name, value in state["fields"].items():
+        for name, value in fields.items():
             if name in self.immutable_fields:
                 key = name.partition("/")[2] or name
-                first = value[int(valid_slots[0])]
-                # Loading old dense checkpoints must verify all valid entries.
-                # Native compressed checkpoints need only check their base.
-                if value.stride(0) != 0:
-                    require_finite((value[valid_slots.to(value.device)] == first).all(),
-                        f"Checkpoint replay field is not immutable: {name}")
+                first = value[0]
                 if key not in self._immutable_bases:
                     self._immutable_bases[key] = first.to(self.device).clone()
                 base = self._immutable_bases[key]
@@ -254,16 +253,6 @@ class OnlineReplay:
                 self.fields[name] = base[None].expand(self.capacity, *base.shape)
             else:
                 self.fields[name] = value.to(self.device)
-        if CONTINUITY_FIELD not in self.fields:
-            # Legacy snapshots have all physical labels needed to recover the
-            # boundary exactly. Do not silently treat old pushes as continuous.
-            continuity = torch.zeros((self.capacity, self.num_envs), dtype=torch.bool, device=self.device)
-            order = self.order()
-            for offset in range(1, self.size):
-                continuity[order[offset]] = physical_state_continuity(
-                    self.fields["current/state"][order[offset]],
-                    self.fields["next/state"][order[offset-1]])
-            self.fields[CONTINUITY_FIELD] = continuity
 
 
 def imagination_batch(replay, task, com, size, horizon):

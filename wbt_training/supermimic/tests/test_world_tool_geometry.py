@@ -33,7 +33,7 @@ def test_offline_box_fixture_drives_reference_model_and_retains_state_action_gra
     context=torch.zeros(2,33);context[:,0]=.75
     action=torch.zeros(2,29,requires_grad=True)
     with torch.no_grad():
-        model.network[-1].weight.normal_(std=.01)
+        model.dynamics.mlp.net[-1].weight.normal_(std=.01)
     prediction=model(state,action,terrain,context)
     assert prediction.shape==(2,71)
     errors=torch.stack((prediction[:,2].abs(),prediction[:,0].abs(),prediction[:,13].abs()),-1)

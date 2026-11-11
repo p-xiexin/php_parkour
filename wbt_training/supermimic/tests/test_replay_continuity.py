@@ -56,15 +56,13 @@ def test_imagination_seeds_can_start_immediately_after_a_push():
     assert (sample["current/frame"][:, 0] == 4).any()
 
 
-def test_ring_wrap_and_legacy_snapshot_reconstruct_physical_boundaries():
+def test_ring_wrap_snapshot_preserves_recorded_physical_boundaries():
     replay = replay_with_push(ticks=12, push_at=8)
-    old = replay.state_dict()
-    old["fields"] = {key: value for key, value in old["fields"].items() if key != CONTINUITY_FIELD}
     restored = OnlineReplay(8, 3)
-    restored.load_state_dict(old)
+    restored.load_state_dict(replay.state_dict())
     order = restored.order()
     assert torch.equal(restored.fields["current/frame"][order, 0], torch.arange(4, 12))
-    assert not restored.fields[CONTINUITY_FIELD][order[0]].any()
+    torch.testing.assert_close(restored.fields[CONTINUITY_FIELD],replay.fields[CONTINUITY_FIELD],atol=0,rtol=0)
     assert restored.fields[CONTINUITY_FIELD][order[1:4]].all()
     assert not restored.fields[CONTINUITY_FIELD][order[4]].any()
     sample = restored.sample_masked(16, 8)
@@ -83,6 +81,20 @@ def test_ring_wrap_and_legacy_snapshot_reconstruct_physical_boundaries():
                              "truncated": torch.zeros(3, dtype=torch.bool)},
                     torch.zeros(3, 1), torch.zeros(3, 1), torch.zeros(3, 1))
     assert restored.fields[CONTINUITY_FIELD][newest+1 if newest+1 < 8 else 0].all()
+
+
+@pytest.mark.parametrize("invalid",["missing","shape","dtype"])
+def test_snapshot_without_current_continuity_schema_is_rejected(invalid):
+    replay=replay_with_push(ticks=12,push_at=8)
+    saved=replay.state_dict()
+    saved["fields"]=dict(saved["fields"])
+    if invalid=="missing":saved["fields"].pop(CONTINUITY_FIELD)
+    elif invalid=="shape":saved["fields"][CONTINUITY_FIELD]=saved["fields"][CONTINUITY_FIELD][:-1]
+    else:saved["fields"][CONTINUITY_FIELD]=saved["fields"][CONTINUITY_FIELD].float()
+    restored=OnlineReplay(8,3)
+    with pytest.raises(ValueError,match="physical continuity"):
+        restored.load_state_dict(saved)
+    assert not restored.size and not restored.fields
 
 
 def test_quaternion_sign_change_is_not_a_physical_discontinuity():
@@ -125,7 +137,7 @@ def test_cuda_replay_masks_external_push_and_survives_snapshot_roundtrip():
     sample = replay.sample_masked(16, 8, device="cpu")
     torch.testing.assert_close(sample["mask"], torch.tensor([[1., 1., 1., 1., 0., 0., 0., 0.]]).expand(16, -1))
     saved = replay.state_dict()
-    saved["fields"] = {k: v.cpu() for k, v in saved["fields"].items() if k != CONTINUITY_FIELD}
+    saved["fields"] = {k: v.cpu() for k, v in saved["fields"].items()}
     restored = OnlineReplay(8, 3, device="cuda")
     restored.load_state_dict(saved)
     sample = restored.sample(64, 4, partition="validation", device="cpu")

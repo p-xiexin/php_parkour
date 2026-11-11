@@ -8,7 +8,7 @@ import torch
 import trimesh
 
 from wbt_training.supermimic.geometry import (
-    BoxTerrain, box_terrain_features, exact_oriented_box, make_box_mesh,
+    BoxTerrain, box_terrain_features, make_box_mesh,
     prepare_reference_box_assets,
 )
 from wbt_training.supermimic.world_model import quat_mul, quat_rotate, vector_quat
@@ -117,18 +117,7 @@ def test_generated_mesh_matches_exact_box_corners_and_ground_is_separate():
         expected=quat_rotate(value[3:7].expand(8,-1),signs*value[7:]/2)+value[:3]
         distance=torch.cdist(expected.double(),torch.tensor(piece.vertices))
         assert float(distance.min(-1).values.max())<1e-6
-        recovered=exact_oriented_box(piece.vertices,piece.faces)
-        fitted=make_box_mesh(torch.tensor([recovered]))
-        assert np.allclose(fitted.bounds,piece.bounds,atol=1e-6)
     assert np.isclose(pieces[-1].bounds[1,2],0.)
-
-
-def test_strict_piece_factory_rejects_non_box_vertex_noise_and_keeps_explicit_case_order():
-    a=make_box_mesh(box()[None]);b=make_box_mesh(box((5.,0.,.5),yaw=.3)[None])
-    geometry=BoxTerrain.from_pieces([a,b],[1,0],torch.tensor([0,1]),max_boxes=2)
-    assert float(geometry.boxes[0,0,0])==pytest.approx(5.)
-    deformed=a.copy();deformed.vertices[0,2]+=.02
-    with pytest.raises(ValueError,match='box'):BoxTerrain.from_pieces([deformed],[0],torch.tensor([0]),max_boxes=1)
 
 
 def write_pair(directory,name,length=3,terrain_boxes=1,variants=2):

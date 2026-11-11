@@ -105,7 +105,7 @@ def test_complete_original_world_model_values_bce_and_all_input_gradients(refere
     nominal=torch.linspace(-.3,.2,29);scales=torch.linspace(.7,1.3,29);thresholds=(.4,.7,.35)
     model=WorldModel(71,29,13*boxes,33,hidden=(32,24),nominal_dof_pos=nominal.tolist(),
         action_scales=scales.tolist(),termination_thresholds=thresholds)
-    with torch.no_grad():model.network[-1].weight.normal_(std=.02);model.network[-1].bias.normal_(std=.01)
+    with torch.no_grad():model.dynamics.mlp.net[-1].weight.normal_(std=.02);model.dynamics.mlp.net[-1].bias.normal_(std=.01)
     original=reference['networks'].WorldModel(terrain_dim=13*boxes,hidden=(32,24),termination_thresholds=thresholds)
     original.dynamics.load_state_dict(model.dynamics.state_dict())
     original.term_head.load_state_dict(model.term_head.state_dict())

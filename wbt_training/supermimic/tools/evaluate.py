@@ -779,7 +779,6 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--num-envs", type=int, default=128)
     parser.add_argument("--seed", type=int, default=100)
-    parser.add_argument("--layout-seed", type=int, default=401)
     parser.add_argument("--max-cases", type=int)
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--simulator",choices=("isaac","mujoco"),default="isaac")
@@ -809,7 +808,7 @@ def main():
     from holosoma.agents.ppo.ppo import PPO
     teacher = next(item for item in config["teachers"] if item["name"] == args.teacher)
     cfg, original = make_config(args.teacher, args.num_envs, args.seed, args.output,
-        headless=args.headless, layout_seed=args.layout_seed, from_preset=True,
+        headless=args.headless,
         registry=teacher["registry"], variants=config["training"]["num_variants"],
         model_settings=config["world_model"])
     env, device, app = setup_simulation_environment(cfg)

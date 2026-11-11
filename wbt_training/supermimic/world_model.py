@@ -47,28 +47,6 @@ def vector_quat(v: torch.Tensor) -> torch.Tensor:
     return torch.cat((v*(.5*torch.sinc(angle/(2*torch.pi))), torch.cos(angle/2)), -1)
 
 
-def state_delta(state: torch.Tensor, nxt: torch.Tensor) -> torch.Tensor:
-    q_inv = quat_conjugate(state[..., 3:7])
-    return torch.cat((
-        quat_rotate(q_inv, nxt[..., :3]-state[..., :3]),
-        rotation_vector(quat_mul(q_inv, nxt[..., 3:7])),
-        quat_rotate(q_inv, nxt[..., 7:10]-state[..., 7:10]),
-        quat_rotate(q_inv, nxt[..., 10:13]-state[..., 10:13]),
-        nxt[..., 13:]-state[..., 13:],
-    ), -1)
-
-
-def integrate(state: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
-    q = state[..., 3:7]
-    return torch.cat((
-        state[..., :3] + quat_rotate(q, delta[..., :3]),
-        torch.nn.functional.normalize(quat_mul(q, vector_quat(delta[..., 3:6])), dim=-1),
-        state[..., 7:10] + quat_rotate(q, delta[..., 6:9]),
-        state[..., 10:13] + quat_rotate(q, delta[..., 9:12]),
-        state[..., 13:] + delta[..., 12:],
-    ), -1)
-
-
 def normalize_context(context: torch.Tensor) -> torch.Tensor:
     """Local calibration b equals minus the reference encoder bias xi."""
     if context.shape[-1] != CONTEXT_DIM:
@@ -257,16 +235,7 @@ class WorldModel(nn.Module):
         self.dynamics=DynamicsMLP(terrain_dim,hidden)
         self.term_head=MLP(6,(64,64),1)
         self.register_buffer("format_version",torch.tensor(MODEL_FORMAT_VERSION))
-        self._network_forward=None;self._term_forward=None;self.use_bf16=False
-
-    @property
-    def net(self):
-        return self.dynamics.mlp.net
-
-    @property
-    def network(self):
-        """Compatibility name for existing weight diagnostics, not another net."""
-        return self.net
+        self.use_bf16=False
 
     def load_state_dict(self,state_dict,strict=True,assign=False):
         version=state_dict.get("format_version")
@@ -274,24 +243,18 @@ class WorldModel(nn.Module):
             raise ValueError("World-model format 11 (complete reference dynamics and termination head) required; legacy weights must be retrained")
         return super().load_state_dict(state_dict,strict=strict,assign=assign)
 
-    def features(self,state,applied_targets,terrain,context):
+    def inputs(self,state,applied_targets,terrain,context):
         if applied_targets.shape[-1]!=29 or terrain.shape[-1]!=self.terrain_dim or context.shape[-1]!=33:
             raise ValueError("Expected actual PD targets29, configured heading-local boxes and context33")
         action=(applied_targets-(self.nominal_dof_pos+context[...,1:30]))/self.action_scales
         return torch.cat((self.spec.canonical(to_reference_state(state)),action,normalize_context(context),terrain),-1)
 
-    def inputs(self,state,applied_targets,terrain,context):
-        return self.features(state,applied_targets,terrain,context)
-
     def forward(self,state,action,terrain,context):
         reference_state=to_reference_state(state)
         with torch.autocast(state.device.type,dtype=torch.bfloat16,enabled=self.use_bf16 and state.is_cuda):
             features=self.inputs(state,action,terrain,context)
-            output=self.dynamics.mlp(features) if self._network_forward is None else self._network_forward(features)
+            output=self.dynamics.mlp(features)
         return from_reference_state(self.spec.integrate(reference_state,output.float()))
-
-    def step(self,state,action,terrain,context):
-        return self(state,action,terrain,context)
 
     def termination_logits(self,errors):
         """Original head: raw errors[...,3] (or a tuple of three tensors) -> logits."""
@@ -302,7 +265,7 @@ class WorldModel(nn.Module):
         x=errors*self.term_scale
         with torch.autocast(x.device.type,dtype=torch.bfloat16,enabled=self.use_bf16 and x.is_cuda):
             values=torch.cat((x,x.abs()),-1)
-            logits=self.term_head(values) if self._term_forward is None else self._term_forward(values)
+            logits=self.term_head(values)
         return logits.float().squeeze(-1)
 
     def physical_state_error(self,predicted,target):
@@ -312,12 +275,8 @@ class WorldModel(nn.Module):
         """Original normalized reference error [...,70]."""
         return self.spec.error_vector(to_reference_state(predicted),to_reference_state(target))
 
-    def enable_acceleration(self,compile_model=True,bf16=True):
+    def enable_acceleration(self,*,bf16=True):
         self.use_bf16=bf16
-        if compile_model:
-            options={"triton.cudagraphs":False}
-            self._network_forward=torch.compile(self.dynamics.mlp.forward,fullgraph=True,dynamic=False,options=options)
-            self._term_forward=torch.compile(self.term_head.forward,fullgraph=True,dynamic=False,options=options)
 
 def model_context(current):
     context = current["context"]

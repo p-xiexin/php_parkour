@@ -75,13 +75,11 @@ def get_supermimic_mdp(env) -> SuperMimicTaskProtocol:
     return task
 
 
-def make_config(skill, num_envs, seed, output, *, headless=True, layout_seed=400,
-                registry=None, variants=None, from_preset=True, model_settings=None):
+def make_config(skill, num_envs, seed, output, *, headless=True,
+                registry=None, variants=None, model_settings=None):
     from holosoma.config_values.logger import disabled
     from wbt_training.utils.checkpoint import apply_preprocess_hook
     from wbt_training.utils.isaacsim_clock import use_php_isaacsim
-    if not from_preset:
-        raise ValueError("Production construction uses the PHP preset, never a PPO checkpoint")
     if registry is None or variants is None:
         config = json.loads((Path(__file__).parent/"configs/teachers.json").read_text())
         canonical = "low-climb-76" if skill == "climb" else skill
@@ -515,9 +513,9 @@ def configure_world_model(env, settings):
 
 
 def terrain_grid_contract(ray_starts):
-    """Require CNN rows to be heading-y and columns heading-x, without reordering."""
+    """Require actor height-grid rows heading-y and columns heading-x, without reordering."""
     if ray_starts.shape != (289,3) or not bool(torch.isfinite(ray_starts).all()):
-        raise ValueError("Terrain CNN requires 289 finite spatial ray starts")
+        raise ValueError("Actor height grid requires 289 finite spatial ray starts")
     grid = ray_starts.reshape(17,17,3)
     dx,dy = grid[0,1:,0]-grid[0,:-1,0],grid[1:,0,1]-grid[:-1,0,1]
     if (not torch.allclose(grid[:,:,0],grid[:1,:,0].expand(17,-1),atol=1e-6,rtol=0) or
@@ -526,7 +524,7 @@ def terrain_grid_contract(ray_starts):
         not bool((dx>0).all() & (dy>0).all()) or
         not torch.allclose(dx,dx[:1].expand_as(dx),atol=1e-6,rtol=0) or
         not torch.allclose(dy,dy[:1].expand_as(dy),atol=1e-6,rtol=0)):
-        raise ValueError("Terrain CNN ray ordering must be a regular 17x17 grid: rows heading-y, columns heading-x")
+        raise ValueError("Actor height grid ray ordering must be a regular 17x17 grid: rows heading-y, columns heading-x")
     return {"axes":["heading_y","heading_x"],"spacing_m":[float(dy[0]),float(dx[0])]}
 
 

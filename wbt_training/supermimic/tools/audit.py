@@ -398,7 +398,7 @@ def verify_checkpoint_lifecycle(env, networks, cfg, output):
 def audit_world_checkpoint(argv):
     """Independent physical state and learned-termination checks."""
     from ..replay import OnlineReplay,valid_sequence_starts,heldout_masks,CONTINUITY_FIELD
-    from ..world_model import model_context,select_fields,state_delta,WORLD_KEYS,prepare_world_batch
+    from ..world_model import model_context,select_fields,quat_conjugate,quat_mul,rotation_vector,WORLD_KEYS,prepare_world_batch
     from .benchmark import load_fixture
     from ..train import read_config
     parser=argparse.ArgumentParser(description="Independent 1/4/8-step world-model audit")
@@ -458,7 +458,8 @@ def audit_world_checkpoint(argv):
                 "improvement_over_zero_delta":float(1-error/zero.clamp_min(1e-8)),
                 "root_rmse_m":float((prediction[:,:3]-target[:,:3]).square().mean().sqrt()),
                 "body_position_rmse_m":float((predicted_body-actual_body).square().mean().sqrt()),
-                "root_orientation_mean_rad":float(state_delta(target,prediction)[:,3:6].norm(dim=-1).mean())}
+                "root_orientation_mean_rad":float(rotation_vector(quat_mul(
+                    quat_conjugate(target[:,3:7]),prediction[:,3:7])).norm(dim=-1).mean())}
             records[str(step+1)].update(termination_error_metrics(torch.stack(logits),torch.stack(labels)))
     checkpoint=torch.load(run/"last.pt",map_location="cpu",weights_only=False,mmap=True)
     counters=checkpoint["counters"]
@@ -491,14 +492,12 @@ def main():
     parser.add_argument("--teacher", choices=[item["name"] for item in teachers], default=teachers[0]["name"])
     parser.add_argument("--num-envs", type=int, default=512)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--layout-seed", type=int, default=400)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--lifecycle", action="store_true", help="Also check real save/restore in a private scene")
     parser.add_argument("--startup-only", action="store_true", help="Only run production construction/startup gates")
     args = parser.parse_args()
     torch.set_num_threads(4)
-    cfg, _ = make_config(args.teacher, args.num_envs, args.seed, args.output.resolve(),
-        layout_seed=args.layout_seed, from_preset=True)
+    cfg, _ = make_config(args.teacher, args.num_envs, args.seed, args.output.resolve())
     from holosoma.utils.sim_utils import setup_simulation_environment, close_simulation_app
     from holosoma.agents.ppo.ppo import PPO
 

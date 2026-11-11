@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from wbt_training.supermimic.world_model import (
-    MODEL_FORMAT_VERSION,WorldModel,from_reference_state,integrate,masked_world_loss,
+    MODEL_FORMAT_VERSION,ReferenceStateSpec,WorldModel,from_reference_state,masked_world_loss,
     model_context,normalize_context,prepare_world_batch,quat_mul,quat_rotate,
     to_reference_state,vector_quat,
 )
@@ -16,7 +16,7 @@ def network(terrain_dim=39):
     torch.manual_seed(217)
     result=WorldModel(71,29,terrain_dim,33,hidden=(32,24),nominal_dof_pos=torch.linspace(-.2,.2,29).tolist())
     with torch.no_grad():
-        result.network[-1].weight.normal_(std=.02);result.network[-1].bias.normal_(std=.01)
+        result.dynamics.mlp.net[-1].weight.normal_(std=.02);result.dynamics.mlp.net[-1].bias.normal_(std=.01)
     return result
 
 
@@ -26,7 +26,7 @@ def samples(leading=(4,),terrain_dim=39):
     state[...,3:7]=vector_quat(torch.randn(*leading,3)*.2)
     action=torch.randn(*leading,29)*.2;terrain=torch.randn(*leading,terrain_dim)*.3
     context=torch.randn(*leading,33)*.003;context[...,0]+=.75
-    nxt=integrate(state,torch.randn(*leading,70)*.01)
+    nxt=from_reference_state(ReferenceStateSpec().integrate(to_reference_state(state),torch.randn(*leading,70)*.01))
     return state,action,terrain,context,nxt
 
 
@@ -43,7 +43,7 @@ def test_context33_converts_local_calibration_to_reference_encoder_bias():
 @pytest.mark.parametrize('leading',[(4,),(2,3),()])
 def test_complete_world_model_has_original_parameter_tree_and_no_custom_force_path(leading):
     model=network();state,action,terrain,context,_=samples(leading)
-    assert model.dynamics.mlp.net[0].in_features==133+39 and model.net[-1].out_features==70
+    assert model.dynamics.mlp.net[0].in_features==133+39 and model.dynamics.mlp.net[-1].out_features==70
     assert model.term_head.net[0].in_features==6 and model.term_head.net[-1].out_features==1
     assert [m.out_features for m in model.term_head.net if isinstance(m,torch.nn.Linear)]==[64,64,1]
     assert not any(isinstance(m,torch.nn.LayerNorm) for m in model.modules())
@@ -51,7 +51,6 @@ def test_complete_world_model_has_original_parameter_tree_and_no_custom_force_pa
     assert not hasattr(model,'update_statistics') and not hasattr(model,'refit_preserving_function')
     predicted=model(state,action,terrain,context)
     assert isinstance(predicted,torch.Tensor) and predicted.shape==state.shape
-    torch.testing.assert_close(model.step(state,action,terrain,context),predicted)
     torch.testing.assert_close(from_reference_state(to_reference_state(state)),state,atol=2e-7,rtol=1e-6)
 
 
@@ -72,7 +71,7 @@ def test_failure_head_scales_errors_and_keeps_state_input_gradient():
     logits=model.termination_logits(errors)
     torch.testing.assert_close(logits,model.termination_logits(tuple(errors.unbind(-1))))
     loss=torch.nn.functional.binary_cross_entropy_with_logits(logits,torch.tensor([0.,1.,0.,1.]))
-    dynamics_grad,action_grad,head_grad=torch.autograd.grad(loss,(model.net[0].weight,action,model.term_head.net[0].weight))
+    dynamics_grad,action_grad,head_grad=torch.autograd.grad(loss,(model.dynamics.mlp.net[0].weight,action,model.term_head.net[0].weight))
     assert all(torch.isfinite(g).all() and g.abs().sum()>0 for g in (dynamics_grad,action_grad,head_grad))
     torch.testing.assert_close(model.term_scale,1/torch.tensor([.5,.8,.5]))
 

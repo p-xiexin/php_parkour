@@ -29,8 +29,6 @@ from .replay import imagination_batch
 @dataclass
 class TrainingSchedule:
     utd: float
-    prefill_steps: int
-    wm_only_iterations: int
     lr_decay_iterations: int
     base_lr: float
     min_fraction: float
@@ -39,8 +37,7 @@ class TrainingSchedule:
     @classmethod
     def from_config(cls, config, **state):
         values = config if isinstance(config, dict) else vars(config)
-        return cls(utd=values["utd"], prefill_steps=values["prefill_steps"],
-            wm_only_iterations=values["wm_only_iterations"], lr_decay_iterations=values["lr_decay_iterations"],
+        return cls(utd=values["utd"], lr_decay_iterations=values["lr_decay_iterations"],
             base_lr=values["learning_rate"], min_fraction=values["lr_min_fraction"], **state)
 
     def next_collection_steps(self):
@@ -201,7 +198,7 @@ def main():
     torch.set_float32_matmul_precision("high")
     torch.backends.cuda.matmul.allow_tf32 = True
     cfg, _ = make_config(args.teacher, args.num_envs, args.seed, args.output,
-        layout_seed=args.layout_seed, registry=args.registry, variants=args.num_variants,
+        registry=args.registry, variants=args.num_variants,
         model_settings=config["world_model"])
     from holosoma.utils.sim_utils import setup_simulation_environment, close_simulation_app
     from holosoma.agents.ppo.ppo import PPO
@@ -284,8 +281,8 @@ def main():
             "options": dataclasses.asdict(learner.options), "schedule": dataclasses.asdict(schedule),
             "actor_critic": "original PHP 449/575 inputs, 512/256/128 MLPs, 29 actions; no new actor fields",
             "world_model": dict(model.model_config),
-            "model_mlp_input_dim": model.network[0].in_features,
-            "model_output_dim": model.network[-1].out_features,
+            "model_mlp_input_dim": model.dynamics.mlp.net[0].in_features,
+            "model_output_dim": model.dynamics.mlp.net[-1].out_features,
             "model_input_features": "reference canonical71 + reconstructed raw action29 + context33 + heading-local exact boxes13*K; fixed scales and explicit velocity integration",
             "world_model_design": "Reference dynamics.mlp.net plus term_head.net; masked sum70 state error plus termination BCE, one optimizer and shared gradient clipping; no contact prediction or contact proxy",
             "changes_from_user_reference": "Full world-model design ported; PHP actor449/critic575, task clock/reference adapter and existing learner retained; other PHP reward weights retained; replay adapted to 24 GB GPU",
@@ -316,7 +313,7 @@ def main():
 
         if replay.size < args.prefill_steps:
             collect(args.prefill_steps-replay.size)
-        model.enable_acceleration(compile_model=False, bf16=args.world_bf16)
+        model.enable_acceleration(bf16=args.world_bf16)
         world_loss_fn = lambda window: masked_world_loss(model, task, window)
         if args.compile:
             world_loss_fn = compile_training(learner, masked_world_loss, bf16=args.world_bf16)

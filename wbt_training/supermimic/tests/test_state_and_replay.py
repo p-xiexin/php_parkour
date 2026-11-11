@@ -3,7 +3,7 @@ from types import SimpleNamespace as NS
 import torch
 
 from wbt_training.supermimic.replay import valid_sequence_starts, heldout_masks
-from wbt_training.supermimic.world_model import vector_quat, quat_mul, state_delta, integrate, WorldModel
+from wbt_training.supermimic.world_model import vector_quat, WorldModel
 
 
 def test_sequences_never_cross_reset_clip_frame_or_layout():
@@ -32,21 +32,9 @@ def test_validation_never_shares_clip_or_layout_with_training():
     assert train.any() and val.any()
 
 
-def test_local_increment_roundtrip_and_quaternion_sign():
-    torch.manual_seed(5)
-    s = torch.randn(20, 71)
-    s[:, 3:7] = vector_quat(torch.randn(20, 3))
-    d = torch.randn(20, 70)*.1
-    nxt = integrate(s, d)
-    torch.testing.assert_close(state_delta(s, nxt), d, atol=1e-6, rtol=1e-5)
-    nxt[:, 3:7] *= -1
-    torch.testing.assert_close(state_delta(s, nxt), d, atol=1e-6, rtol=1e-5)
-    torch.testing.assert_close(nxt[:, 3:7].norm(dim=-1), torch.ones(20))
-
-
 def test_model_frozen_parameters_still_propagate_action_gradient():
     model = WorldModel(71, 29, 39, 33, hidden=(32, 16))
-    torch.nn.init.normal_(model.network[-1].weight, std=.02)
+    torch.nn.init.normal_(model.dynamics.mlp.net[-1].weight, std=.02)
     model.requires_grad_(False)
     state = torch.zeros(4, 71)
     state[:, 6] = 1
@@ -178,7 +166,7 @@ def test_terrain_does_not_expand_top_face_across_near_edge_ray():
 def test_reference_model_scales_and_predictions_are_fixed_without_refit_path():
     torch.manual_seed(123)
     model = WorldModel(71, 29, 39, 33, hidden=(32, 16))
-    torch.nn.init.normal_(model.network[-1].weight, std=.02)
+    torch.nn.init.normal_(model.dynamics.mlp.net[-1].weight, std=.02)
     state = torch.randn(20, 71)
     state[:, 3:7] = vector_quat(torch.randn(20, 3)*.1)
     action, terrain = torch.randn(20, 29), torch.randn(20, 39)
