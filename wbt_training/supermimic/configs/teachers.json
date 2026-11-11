@@ -1,0 +1,59 @@
+{
+  "reference": "yhx1203/supermimic_parkour@f398519453a25b3f10722626b7356266d8b7f875",
+  "output_root": "work/teachers-v5-reference-world",
+  "reuse_previous_world_model": true,
+  "world_model": {
+    "context_dim": 33,
+    "backend": "yhx1203-supermimic-parkour-f398519-full-world-model",
+    "terrain_representation": "heading_local_boxes",
+    "max_boxes": 15
+  },
+  "reset_sampling": {
+    "mode": "return_quality",
+    "bin_seconds": 1.0,
+    "uniform_fraction": 0.5,
+    "hard_fraction": 0.4,
+    "history_fraction": 0.1,
+    "hardness": 25.0,
+    "return_ema": 0.2,
+    "history_ema": 0.001
+  },
+  "training": {
+    "iterations": 16000,
+    "seed": 42,
+    "layout_seed": 400,
+    "num_envs": 4096,
+    "model_batch": 2048,
+    "policy_batch": 4096,
+    "horizon": 32,
+    "world_horizon": 8,
+    "world_batches": 10,
+    "utd": 0.4,
+    "prefill_steps": 64,
+    "wm_only_iterations": 500,
+    "learning_rate": 0.0002,
+    "lr_decay_iterations": 250000,
+    "lr_min_fraction": 0.03,
+    "exploration_std": 0.1,
+    "critic_epochs": 5,
+    "critic_minibatches": 4,
+    "value_ema": 0.01,
+    "normalize_values": false,
+    "world_hidden": [2048, 2048, 2048],
+    "world_bf16": true,
+    "compile": true,
+    "replay_device": "cuda",
+    "replay_ticks": 64,
+    "num_variants": 10,
+    "checkpoint_every": 500,
+    "log_every": 100,
+    "timing_every": 0
+  },
+  "teachers": [
+    {"name": "locomotion", "registry": "motions-locomotion"},
+    {"name": "low-step", "registry": "motions-low-step"},
+    {"name": "high-step", "registry": "motions-high-step"},
+    {"name": "low-climb-76", "registry": "motions-low-climb-76"},
+    {"name": "high-climb-76", "registry": "motions-high-climb-76"}
+  ]
+}

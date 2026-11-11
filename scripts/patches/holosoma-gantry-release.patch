@@ -1,0 +1,37 @@
+diff --git a/src/holosoma/holosoma/simulator/shared/virtual_gantry.py b/src/holosoma/holosoma/simulator/shared/virtual_gantry.py
+index 41ab338..8d6ad34 100644
+--- a/src/holosoma/holosoma/simulator/shared/virtual_gantry.py
++++ b/src/holosoma/holosoma/simulator/shared/virtual_gantry.py
+@@ -362,25 +362,22 @@ class VirtualGantry:
+             self.sim.applied_forces[mj_body_id, :3] = force
+ 
+     def _clear_forces_mujoco(self) -> None:
+-        """Clear forces in MuJoCo (WarpBackend only - ClassicBackend doesn't need it).
++        """Clear the attached body's persistent external wrench on either backend.
+ 
+-        WarpBackend requires explicit clearing of GPU tensors when disabling the gantry,
+-        while ClassicBackend's numpy array clearing happens naturally through the
+-        simulation step (xfrc_applied is automatically zeroed each step by MuJoCo).
+-
+-        This method only clears forces for the specific body the gantry is attached to,
+-        leaving other external forces unaffected.
++        MuJoCo does not reset ``xfrc_applied`` during ``mj_step``. Both the
++        classic NumPy view and Warp tensor must therefore be cleared explicitly
++        when disabling the gantry. Other bodies' applied forces are preserved.
+         """
+         env_id = 0  # Virtual gantry only supports single environment
++        mj_body_id = self.sim.body_ids[self.body_link_id]
+ 
+         if isinstance(self.sim.applied_forces, torch.Tensor):
+             # WarpBackend: Clear GPU tensor for this body only
+             # Zero out both forces [0:3] and torques [3:6] for completeness
+             # Map 0-based body_names index to full-model xfrc layout via body_ids.
+-            mj_body_id = self.sim.body_ids[self.body_link_id]
+             self.sim.applied_forces[env_id, mj_body_id, :] = 0.0
+-        # ClassicBackend (numpy array): Do nothing
+-        # MuJoCo automatically zeros xfrc_applied each step, so no explicit clearing needed
++        else:
++            self.sim.applied_forces[mj_body_id, :] = 0.0
+ 
+     def _apply_force_isaacgym(self, link_id: int, force: npt.NDArray[np.float64]) -> None:
+         """Apply force to rigid body in IsaacGym simulator.

@@ -1,0 +1,70 @@
+{
+  "bundle": "/home/intern/Desktop/php_parkour/models/official-student-assets-v1",
+  "models": {
+    "depth_backbone": {
+      "sha256": "5b22466a218944e3b0ab0f4f82a910e3eec35375ee03e7fb94eb65fa88431b56",
+      "inputs": {
+        "depth_image": [
+          1,
+          58,
+          87
+        ]
+      },
+      "outputs": {
+        "depth_latent": [
+          1,
+          32
+        ]
+      }
+    },
+    "student": {
+      "sha256": "e426c4206181d511b838c76efc48e43636299b76cb5a15183977011589931628",
+      "inputs": {
+        "obs": [
+          1,
+          140
+        ],
+        "time_step": [
+          1,
+          1
+        ]
+      },
+      "outputs": {
+        "actions": [
+          1,
+          29
+        ],
+        "joint_pos": [
+          1,
+          29
+        ],
+        "joint_vel": [
+          1,
+          29
+        ],
+        "body_pos_w": [
+          1,
+          32,
+          3
+        ],
+        "body_quat_w": [
+          1,
+          32,
+          4
+        ],
+        "body_lin_vel_w": [
+          1,
+          32,
+          3
+        ],
+        "body_ang_vel_w": [
+          1,
+          32,
+          3
+        ]
+      }
+    }
+  },
+  "onnx_checker": "passed",
+  "connected_cpu_inference": "passed (zero and seeded random observations)"
+}

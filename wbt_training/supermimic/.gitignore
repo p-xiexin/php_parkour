@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+.venv/
+work/
+reference/Uni-SuperMimic/
+reference/supermimic-repro/
+artifacts/**/*.pt
+artifacts/**/*.onnx

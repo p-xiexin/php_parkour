@@ -111,3 +111,87 @@ def test_internal_clip_ends_reset_before_combined_file_end():
     MotionCommand.step(cmd)
     assert cmd.motion_end_reset.tolist() == [True, True, False, True]
     assert cmd.time_steps.tolist() == [0, 0, 21, 0]
+
+
+def test_balanced_evaluation_starts_each_expert_at_its_clip_boundary():
+    cmd = make_command(num_experts=2, num_envs=128)
+    cmd.motion.motion_idxs = torch.tensor([0, 0, 0, 1, 1, 1, 1, 1])
+    cmd.motion.motion_ends = torch.tensor([False, False, True, False, False, False, False, True])
+    cmd.motion.time_step_total = 8
+    cmd._env.is_evaluating = True
+    cmd._sample_expert_balanced(torch.arange(128), 128)
+    assert set(cmd.time_steps.tolist()) == {0, 3}
+    torch.testing.assert_close(cmd.motion_ids, cmd.motion.motion_idxs[cmd.time_steps])
+
+
+def make_reset_command(push_enabled, noise_scale):
+    cmd = PhpMotionCommand.__new__(PhpMotionCommand)
+    cmd.device = "cpu"
+    cmd.time_steps = torch.tensor([0, 2, 0])
+    cmd.motion_ids = torch.zeros(3, dtype=torch.long)
+    cmd._root_body_index_in_motion = 1
+    cmd.use_configured_root_velocity_noise = False
+    positions = torch.arange(36, dtype=torch.float32).reshape(6, 2, 3)
+    cmd.motion = SimpleNamespace(
+        time_step_total=6,
+        motion_idxs=torch.tensor([0, 0, 0, 1, 1, 1]),
+        motion_ends=torch.tensor([False, False, True, False, False, True]),
+        _body_pos_w=positions,
+        _body_quat_w=torch.tensor([0.0, 0.0, 0.0, 1.0]).repeat(6, 2, 1),
+        _body_lin_vel_w=torch.ones(6, 2, 3) * 2,
+        _body_ang_vel_w=torch.zeros(6, 2, 3),
+        get_joint_pos=lambda steps: torch.zeros(len(steps), 1),
+        get_joint_vel=lambda steps: torch.zeros(len(steps), 1),
+        has_object=False,
+    )
+    cmd.motion_cfg = SimpleNamespace(
+        use_adaptive_timesteps_sampler=False,
+        start_at_timestep_zero_prob=0.0,
+        resample_on_motion_end=True,
+        default_pose_transition_strategy="none",
+    )
+    cmd.init_pose_cfg = SimpleNamespace(
+        dof_pos=0.0, overall_noise_scale=noise_scale,
+        root_pos=(0.0, 0.0, 0.0), root_rot=(0.0, 0.0, 0.0),
+    )
+    push = SimpleNamespace(enabled=push_enabled, max_push_vel=torch.ones(6) * 10)
+    cmd._env = SimpleNamespace(
+        is_evaluating=False,
+        randomization_manager=SimpleNamespace(get_state=lambda name: push),
+        simulator=SimpleNamespace(
+            scene=SimpleNamespace(env_origins=torch.zeros(3, 3)),
+            dof_pos_limits=torch.tensor([[-1.0, 1.0]]),
+            dof_pos=torch.zeros(3, 1), dof_vel=torch.zeros(3, 1),
+            robot_root_states=torch.zeros(3, 13),
+        ),
+    )
+    cmd._expert_balancing_active = lambda: True
+    cmd._ensure_index_tensor = lambda ids: ids
+
+    def sample(ids, n):
+        cmd.time_steps[ids] = torch.tensor([2, 5])
+        return torch.zeros(n, dtype=torch.long), torch.full((n,), 6, dtype=torch.long)
+
+    cmd._sample_expert_balanced = sample
+    return cmd
+
+
+@pytest.mark.parametrize("push_enabled,noise_scale", [(False, 1.0), (True, 0.0)])
+def test_balanced_reset_preserves_other_envs_root_body_and_noise_settings(push_enabled, noise_scale):
+    cmd = make_reset_command(push_enabled, noise_scale)
+    cmd.reset(torch.tensor([0, 2]))
+    # Selected clip ends advance/wrap. Env 1 is also at an end but was NOT reset.
+    assert cmd.time_steps.tolist() == [3, 2, 0]
+    assert cmd.motion_ids.tolist() == [1, 0, 0]
+    states = cmd._env.simulator.robot_root_states
+    torch.testing.assert_close(states[[0, 2], :3], cmd.motion._body_pos_w[[3, 0], 1])
+    torch.testing.assert_close(states[[0, 2], 7:10], torch.full((2, 3), 2.0))
+    torch.testing.assert_close(states[1], torch.zeros(13))
+
+
+def test_balanced_evaluation_does_not_update_adaptive_failure_statistics():
+    cmd = make_reset_command(False, 1.0)
+    cmd._env.is_evaluating = True
+    cmd.motion_cfg.use_adaptive_timesteps_sampler = True
+    # No termination manager/sampler is installed: evaluation must not access it.
+    cmd.reset(torch.tensor([0, 2]))

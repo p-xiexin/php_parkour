@@ -49,7 +49,7 @@ class PhpMotionCommand(MotionCommand):
     # Upstream ``MotionCommand.reset`` body length (in lines) that this
     # subclass was written against. Bumping holosoma will trip the guard if
     # the method is edited, which is the signal to re-diff the copy below.
-    _UPSTREAM_RESET_LINES = 189
+    _UPSTREAM_RESET_LINES = 225
 
     def __init__(self, cfg: Any, env: Any):
         super().__init__(cfg, env)
@@ -382,6 +382,20 @@ class PhpMotionCommand(MotionCommand):
         pool_lengths = self._expert_pool_lengths
         num_experts = self._num_experts
 
+        if self._env.is_evaluating:
+            # Like upstream's zero phase, evaluation starts at a clip boundary.
+            # Keep expert balancing: frame zero of the combined file belongs to
+            # only one teacher, so choose among each expert's own clip starts.
+            clip_starts = torch.zeros_like(self.motion.motion_ends)
+            clip_starts[0] = True
+            clip_starts[1:] = self.motion.motion_ends[:-1]
+            pools = [pool[clip_starts[pool]] for pool in pools]
+            if any(pool.numel() == 0 for pool in pools):
+                raise ValueError("Every expert must have a clip start for evaluation")
+            pool_lengths = torch.tensor(
+                [pool.numel() for pool in pools], dtype=torch.long, device=self.device
+            )
+
         expert_ids = torch.randint(0, num_experts, (n,), device=self.device)
         pool_len_for_env = pool_lengths[expert_ids]
         pool_pos = (torch.rand(n, device=self.device) * pool_len_for_env.float()).long()
@@ -447,23 +461,15 @@ class PhpMotionCommand(MotionCommand):
         if env_ids.numel() == 0:
             return
 
-        # 0. Sample the time steps. `phase` is drawn to keep parity with
-        # upstream (the adaptive sampler's failed-bin bookkeeping must still
-        # run), but the expert-balanced branch below indexes frame pools
-        # directly rather than scaling a phase into a clip range.
-        if self.motion_cfg.use_adaptive_timesteps_sampler:
+        # Keep upstream's training-only failure bookkeeping. Expert balancing
+        # samples explicit frame pools instead of the upstream global sampler.
+        if self.motion_cfg.use_adaptive_timesteps_sampler and not self._env.is_evaluating:
             episode_failed = self._env.termination_manager.terminated[env_ids]
             if torch.any(episode_failed):
                 failed_at_time_step = self.time_steps[env_ids][episode_failed]
                 self.adaptive_timesteps_sampler.update_current_bin_failed_count(
                     failed_at_time_step
                 )
-            phase = self.adaptive_timesteps_sampler.sample(env_ids.numel())
-        else:
-            phase = torch.rand(env_ids.numel(), device=self.device)
-
-        if self._env.is_evaluating:
-            phase = torch.zeros_like(phase)
 
         n = env_ids.numel()
         start_idx, end_idx = self._sample_expert_balanced(env_ids, n)
@@ -480,20 +486,29 @@ class PhpMotionCommand(MotionCommand):
             subset = torch.where(rand_vals < prob, start_idx, subset)
             self.time_steps[env_ids] = subset
 
-        # Pre-advance any frame that is itself a clip-end so the +1 in step() doesn't
-        # land on a discontinuous next-clip frame, then wrap any OOB time_steps to 0.
-        env_ids_end = torch.where(self.motion.motion_ends[self.time_steps])[0]
-        self.time_steps[env_ids_end] += 1
-        self.time_steps[self.time_steps >= self.motion.time_step_total] = 0
+        if self.motion_cfg.resample_on_motion_end:
+            # Only advance the reset envs, never another env at a clip boundary.
+            reset_ts = self.time_steps[env_ids]
+            reset_ts = reset_ts + self.motion.motion_ends[reset_ts].long()
+            reset_ts[reset_ts >= self.motion.time_step_total] = 0
+            self.time_steps[env_ids] = reset_ts
+            # PHP keeps legacy expert IDs here; routing itself is per frame.
+            self.motion_ids[env_ids] = self.motion.motion_idxs[reset_ts]
+        else:
+            already_last = self.time_steps[env_ids] >= end_idx - 1
+            self.time_steps[env_ids] = torch.where(
+                already_last, end_idx - 2, self.time_steps[env_ids]
+            )
 
         # 1. Get the root/body poses from the motion data
-        # Index only reset-env timesteps (raw body index 0 = root, same as root_pos_w property)
+        # Use the configured root body, matching upstream and root_pos_w.
         reset_ts = self.time_steps[env_ids]
         env_origins = self._env.simulator.scene.env_origins[env_ids]
-        root_pos = self.motion._body_pos_w[reset_ts, 0] + env_origins
-        root_rot = self.motion._body_quat_w[reset_ts, 0]
-        root_lin_vel = self.motion._body_lin_vel_w[reset_ts, 0]
-        root_ang_vel = self.motion._body_ang_vel_w[reset_ts, 0]
+        root_idx = self._root_body_index_in_motion
+        root_pos = self.motion._body_pos_w[reset_ts, root_idx] + env_origins
+        root_rot = self.motion._body_quat_w[reset_ts, root_idx]
+        root_lin_vel = self.motion._body_lin_vel_w[reset_ts, root_idx]
+        root_ang_vel = self.motion._body_ang_vel_w[reset_ts, root_idx]
 
         dof_pos = self.motion.get_joint_pos(reset_ts)
         dof_vel = self.motion.get_joint_vel(reset_ts)
@@ -575,10 +590,13 @@ class PhpMotionCommand(MotionCommand):
                 if push_state is not None
                 else None
             )
-            if _push_vel is None:
+            if _push_vel is None or not getattr(push_state, "enabled", True):
                 max_push_vel = torch.zeros(6, device=self.device)
             else:
-                max_push_vel = torch.abs(_push_vel.to(self.device))
+                max_push_vel = (
+                    torch.abs(_push_vel.to(self.device))
+                    * self.init_pose_cfg.overall_noise_scale
+                )
             root_vel_noise = max_push_vel[:3]
             root_ang_vel_noise_rpy = max_push_vel[3:6]
 
@@ -657,7 +675,7 @@ class PhpMotionCommand(MotionCommand):
             object_states = torch.cat(
                 [target_obj_pos, obj_ori, obj_lin_vel, torch.zeros_like(obj_lin_vel)],
                 dim=-1,
-            )  # (num_envs, 7)
+            )  # (num_envs, 13)
             # 4.3 set the object states in simulator
             self._env.simulator.set_actor_states(
                 [self.object_name], env_ids, object_states
