@@ -40,6 +40,7 @@ import tyro
 from holosoma.agents.base_algo.base_algo import BaseAlgo
 from holosoma.config_types.eval_callback import EvalCallbacksConfig
 from holosoma.config_types.experiment import ExperimentConfig
+from holosoma.config_types.video import SphericalCameraConfig
 from holosoma.utils.config_utils import CONFIG_NAME
 from holosoma.utils.eval_utils import (
     CheckpointConfig,
@@ -72,13 +73,17 @@ def run_eval(
     tyro_config = use_php_isaacsim(tyro_config)
     tyro_config = apply_preprocess_hook(tyro_config)
 
-    # Leave the interactive viewport under manual camera control during evaluation.
     viewer = tyro_config.simulator.config.viewer
-    object.__setattr__(
-        tyro_config.simulator.config,
-        "viewer",
-        dataclasses.replace(viewer, enable_tracking=False),
-    )
+    if viewer.camera is None:
+        object.__setattr__(
+            tyro_config.simulator.config,
+            "viewer",
+            dataclasses.replace(
+                viewer,
+                enable_tracking=True,
+                camera=SphericalCameraConfig(tracking_body_name="auto"),
+            ),
+        )
 
     env, device, simulation_app = setup_simulation_environment(tyro_config)
 

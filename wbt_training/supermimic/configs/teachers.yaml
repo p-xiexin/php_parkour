@@ -1,0 +1,137 @@
+reference: HybridRobotics/supermimic@abc124c1bd5976341034668af3d12c087f2f1f55
+teacher: locomotion
+output: null
+output_root: work/teachers-v5-reference-world
+env:
+  num_envs: 4096
+  headless: true
+data:
+  num_variants: 10
+  max_boxes: 15
+model:
+  world:
+    _target_: wbt_training.supermimic.world_model.WorldModel
+    hidden:
+    - 2048
+    - 2048
+    - 2048
+  world_bf16: true
+  actor:
+    _target_: holosoma.config_types.algo.ModuleConfig
+    type: MLP
+    input_dim:
+    - actor_obs
+    output_dim:
+    - robot_action_dim
+    layer_config:
+      _target_: holosoma.config_types.algo.LayerConfig
+      hidden_dims:
+      - 512
+      - 256
+      - 128
+      activation: ELU
+      dropout_prob: 0.0
+      use_layer_norm: false
+    min_noise_std: null
+    min_mean_noise_std: null
+  critic:
+    _target_: holosoma.config_types.algo.ModuleConfig
+    type: MLP
+    input_dim:
+    - critic_obs
+    output_dim:
+    - 1
+    layer_config:
+      _target_: holosoma.config_types.algo.LayerConfig
+      hidden_dims:
+      - 512
+      - 256
+      - 128
+      activation: ELU
+      dropout_prob: 0.0
+      use_layer_norm: false
+    min_noise_std: null
+    min_mean_noise_std: null
+  init_noise_std: 1.0
+train:
+  iterations: 32000
+  seed: 42
+  model_batch: 2048
+  policy_batch: 4096
+  world_horizon: 8
+  world_batches: 10
+  prefill_steps: 64
+  wm_only_iterations: 500
+replay:
+  _target_: wbt_training.supermimic.replay.ReplayBuffer
+  capacity: 1000
+  num_envs: ${env.num_envs}
+  device: cpu
+rollout:
+  _target_: wbt_training.supermimic.imagination.ImaginedRollout
+  horizon: 32
+exploration_std: 0.1
+learner:
+  _target_: wbt_training.supermimic.learner.ImaginedLearner
+  gamma: 0.99
+  lam: 0.95
+  critic_epochs: 5
+  critic_minibatches: 4
+  value_ema: 0.01
+  normalize_values: false
+optimizer:
+  world:
+    _target_: wbt_training.supermimic.optimizer.mlp_optimizers
+    lr: 0.0002
+  actor:
+    _target_: wbt_training.supermimic.optimizer.mlp_optimizers
+    lr: ${optimizer.world.lr}
+    betas:
+    - 0.9
+    - 0.95
+  critic:
+    _target_: wbt_training.supermimic.optimizer.mlp_optimizers
+    lr: ${optimizer.world.lr}
+loss:
+  _target_: wbt_training.supermimic.wm_loss.WorldModelLoss
+schedule:
+  _target_: wbt_training.supermimic.schedule.TrainingSchedule
+  utd: 0.4
+reset_sampling:
+  horizon: 20
+  memory: 256
+  steepness: 25.0
+  explore: 0.5
+  keep: 0.1
+log:
+  wandb:
+    project: php-supermimic
+    entity: p-xiexin
+    name: ${teacher}
+    run_id: null
+    mode: online
+checkpoint:
+  every: 1000
+  resume: null
+  world_model_init: null
+curriculum:
+  teachers:
+  - name: locomotion
+    registry: motions-locomotion
+  - name: low-step
+    registry: motions-low-step
+  - name: high-step
+    registry: motions-high-step
+  - name: low-climb-76
+    registry: motions-low-climb-76
+  - name: high-climb-76
+    registry: motions-high-climb-76
+  reuse_previous_world_model: true
+hydra:
+  run:
+    dir: wbt_training/supermimic/work/hydra/${now:%Y-%m-%d_%H-%M-%S}
+  sweep:
+    dir: wbt_training/supermimic/work/hydra/multirun/${now:%Y-%m-%d_%H-%M-%S}
+    subdir: ${hydra.job.num}
+  job:
+    chdir: false

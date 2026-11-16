@@ -1,270 +1,114 @@
-"""Real transition storage, sampling and reset/clip/layout masks."""
+"""固定转移存储、参数组和序列采样。"""
 from __future__ import annotations
 
 import torch
-from .acceleration import require_finite
-from .world_model import model_context, select_fields
 
 
-CONTINUITY_FIELD = "current/continuous_from_previous"
-
-
-def physical_state_continuity(current: torch.Tensor, previous_terminal: torch.Tensor,
-                              atol: float = 1e-5) -> torch.Tensor:
-    """Compare logged states across callbacks outside the controlled transition.
-
-    Root pose is xyzw and all other fields are physical scalar/vector values.
-    Quaternion sign is immaterial. In particular, a post-reward velocity push
-    is a boundary for deterministic model fitting, not a failure termination.
-    """
-    if current.shape != previous_terminal.shape or current.shape[-1] < 7:
-        raise ValueError("Physical states must have matching pose/state shapes")
-    linear = torch.cat((current[..., :3]-previous_terminal[..., :3],
-                        current[..., 7:]-previous_terminal[..., 7:]), -1)
-    q = current[..., 3:7]
-    old_q = previous_terminal[..., 3:7]
-    quaternion_error = torch.minimum((q-old_q).abs().amax(-1), (q+old_q).abs().amax(-1))
-    return (linear.abs().amax(-1) <= atol) & (quaternion_error <= atol)
-
-
-def valid_sequence_starts(
-    episode: torch.Tensor,
-    clip: torch.Tensor,
-    frame: torch.Tensor,
-    terrain: torch.Tensor,
-    done: torch.Tensor,
-    horizon: int,
-    continuity: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Return (time, env) starts for complete contiguous real transitions.
-
-    Inputs are [time, env]. A terminal transition is allowed at the final step
-    (its pre-reset state is available), but never in the middle of a sequence.
-    A frame jump, even within the same clip, invalidates a sequence. Optional
-    ``continuity[t]`` says current[t] equals terminal[t-1]; its first element
-    is ignored, so starting AFTER an external perturbation remains valid.
-    """
-    if horizon < 1:
-        raise ValueError("horizon must be positive")
-    if any(x.shape != episode.shape for x in (clip, frame, terrain, done)):
-        raise ValueError("Boundary fields must have identical [time, env] shapes")
-    if continuity is not None and continuity.shape != episode.shape:
-        raise ValueError("Continuity must have the same [time, env] shape")
-    n = episode.shape[0] - horizon + 1
-    if n <= 0:
-        return torch.empty((0, 2), dtype=torch.long, device=episode.device)
-    valid = torch.ones((n, episode.shape[1]), dtype=torch.bool, device=episode.device)
-    for offset in range(1, horizon):
-        valid &= episode[offset:offset+n] == episode[:n]
-        valid &= clip[offset:offset+n] == clip[:n]
-        valid &= terrain[offset:offset+n] == terrain[:n]
-        valid &= frame[offset:offset+n] == frame[:n] + offset
-        valid &= ~done[offset-1:offset-1+n].bool()
-        if continuity is not None:
-            valid &= continuity[offset:offset+n].bool()
-    return valid.nonzero(as_tuple=False)
-
-
-def heldout_masks(clip: torch.Tensor, terrain: torch.Tensor, folds: int = 5):
-    """Independent clip AND layout split; cross-partition pairs are discarded.
-
-    Validation clips/layouts never enter model training. A combined-pair hash
-    alone would leak the same clip or layout into both partitions.
-    """
-    if folds < 2:
-        raise ValueError("At least two folds required")
-    held_clip = clip.remainder(folds) == 0
-    held_terrain = terrain.remainder(folds) == 0
-    return ~held_clip & ~held_terrain, held_clip & held_terrain
-
-
-class OnlineReplay:
-    def __init__(self, capacity_ticks, num_envs, device="cpu", immutable_fields=()):
-        if capacity_ticks < 8:
-            raise ValueError("Replay must support at least eight ticks")
-        self.capacity, self.num_envs = capacity_ticks, num_envs
-        self.cursor, self.size = 0, 0
-        self.fields = {}
+class ReplayBuffer:
+    def __init__(self, capacity, num_envs, *, state_dim, action_dim, body_count,
+                 link_count, actor_dim, critic_dim, context_dim=33, device="cpu"):
+        self.capacity, self.num_envs = capacity, num_envs
         self.device = torch.device(device)
-        self._masked_start_cache = {}
-        self.immutable_fields = frozenset(immutable_fields)
-        self._immutable_bases = {}
+        self.cursor = self.size = 0
+        self.dimensions = dict(state_dim=state_dim, action_dim=action_dim, body_count=body_count,
+            link_count=link_count, actor_dim=actor_dim, critic_dim=critic_dim, context_dim=context_dim)
+        # 所有逐步字段一次分配；参数只保存一次，转移引用参数组编号。
+        shapes = {
+            "state": (state_dim,), "action": (action_dim,), "next_state": (state_dim,),
+            "target_q": (action_dim,), "relative_body_target_pos": (body_count, 3),
+            "relative_body_target_quat": (body_count, 4),
+            "actor_obs": (actor_dim,), "critic_obs": (critic_dim,),
+        }
+        self.fields = {name: torch.empty(capacity, num_envs, *shape, device=self.device)
+                       for name, shape in shapes.items()}
+        for name in ("frame", "episode_step", "parameter_id"):
+            self.fields[name] = torch.zeros(capacity, num_envs, dtype=torch.long, device=self.device)
+        for name in ("terminated", "truncated", "state_valid", "continuous", "observation_valid"):
+            self.fields[name] = torch.zeros(capacity, num_envs, dtype=torch.bool, device=self.device)
+        self.parameters = {name: torch.empty(0, *shape, device=self.device) for name, shape in {
+            "env_origin": (3,), "default_dof_pos": (action_dim,),
+            "context": (context_dim,), "com_offsets": (link_count, 3),
+        }.items()}
 
-    @property
-    def bytes(self):
-        storage = {v.untyped_storage().data_ptr(): v.untyped_storage().nbytes() for v in self.fields.values()}
-        return sum(storage.values())
+    def add_parameters(self, *, env_origin, default_dof_pos, context, com_offsets):
+        """登记一组环境参数，返回各环境的编号；旧参数组继续服务历史数据。"""
+        start = len(self.parameters["context"])
+        for name, value in dict(env_origin=env_origin, default_dof_pos=default_dof_pos,
+                                context=context, com_offsets=com_offsets).items():
+            self.parameters[name] = torch.cat((self.parameters[name], value.detach().to(self.device)), 0)
+        return torch.arange(start, start+len(context), device=self.device)
 
-    def append(self, current, terminal, actor_obs, critic_obs, action):
-        self._masked_start_cache.clear()
-        values = {"current/"+k: v for k, v in current.items()
-                  if k != "contact_forces_history"}
-        values.update({"next/"+k: v for k, v in terminal.items()
-                       if k != "contact_forces_history"})
-        values.update({"actor_obs": actor_obs, "critic_obs": critic_obs, "policy_action": action})
-        if self.size:
-            previous = self.fields["next/state"][(self.cursor-1) % self.capacity]
-            continuity = physical_state_continuity(current["state"].detach().to(self.device), previous)
-        else:
-            continuity = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-        # Derived from physical labels, never trusted from a reused caller dict.
-        values[CONTINUITY_FIELD] = continuity
-        for name, value in values.items():
-            if value.shape[0] != self.num_envs:
-                raise ValueError(f"Unexpected env axis for {name}: {value.shape}")
-            if name in self.immutable_fields:
-                # Current/next static context share ONE per-env table, with a
-                # zero-stride time axis. Every label remains available. Assert
-                # immutability rather than silently rewriting earlier history.
-                key = name.partition("/")[2] or name
-                if key not in self._immutable_bases:
-                    self._immutable_bases[key] = value.detach().to(self.device).clone()
-                base = self._immutable_bases[key]
-                require_finite((base == value.to(self.device)).all(), f"Immutable replay field changed: {name}")
-                if name not in self.fields:
-                    self.fields[name] = base[None].expand(self.capacity, *base.shape)
-                continue
-            if name not in self.fields:
-                self.fields[name] = torch.empty((self.capacity, *value.shape), dtype=value.dtype, device=self.device)
-            self.fields[name][self.cursor].copy_(value.detach().to(self.device))
+    def append(self, transition, parameter_ids):
+        for name, storage in self.fields.items():
+            value = parameter_ids if name == "parameter_id" else transition[name]
+            storage[self.cursor].copy_(value.detach())
         self.cursor = (self.cursor+1) % self.capacity
         self.size = min(self.size+1, self.capacity)
 
     def order(self):
         start = self.cursor if self.size == self.capacity else 0
-        return (torch.arange(self.size, device=self.device)+start).remainder(self.capacity)
+        return (torch.arange(self.size, device=self.device)+start) % self.capacity
 
-    def sample(self, batch_size, horizon, *, partition="train", imagination=False,
-               max_episode_steps=None, device="cuda", keys=None, valid_imagination_start=None):
-        order = self.order()
-        get = lambda name: self.fields[name][order]
-        done = get("next/terminated").bool() | get("next/truncated").bool()
-        starts = valid_sequence_starts(get("current/episode"), get("current/clip"),
-            get("current/frame"), get("current/terrain"), done, 1 if imagination else horizon,
-            continuity=get(CONTINUITY_FIELD))
-        if not len(starts):
-            raise RuntimeError("Replay has no valid sequence")
-        t, e = starts.unbind(1)
-        train, val = heldout_masks(get("current/clip"), get("current/terrain"))
-        mask = train if partition == "train" else val if partition == "validation" else torch.ones_like(train)
-        q, s = get("current/observation_base_quat"), get("current/state")
-        fresh = torch.minimum((q-s[..., 3:7]).abs().amax(-1), (q+s[..., 3:7]).abs().amax(-1)) < 1e-5
-        fresh &= (get("current/scan_pos")-s[..., :3]).abs().amax(-1) < 1e-4
-        if "current/scan_quat" in self.fields:
-            sensor_q = get("current/scan_quat")
-            fresh &= torch.minimum((sensor_q-s[..., 3:7]).abs().amax(-1),
-                (sensor_q+s[..., 3:7]).abs().amax(-1)) < 1e-5
-        if imagination:
-            allowed = mask[t, e] & fresh[t, e]
-            frame = get("current/frame")[t, e]
-            if valid_imagination_start is None or max_episode_steps is None:
-                raise ValueError("Imagination requires reference and timeout boundaries")
-            allowed &= valid_imagination_start(frame, horizon)
-            allowed &= get("current/episode_step")[t, e]+horizon < max_episode_steps
-        else:
-            allowed = torch.stack([mask[t+i, e] & fresh[t+i, e] for i in range(horizon)]).all(0)
-        starts = starts[allowed]
-        if len(starts) == 0:
-            raise RuntimeError(f"Replay has no valid {partition} starts for horizon {horizon}")
-        selected = starts[torch.randint(len(starts), (batch_size,), device=self.device)]
-        t, e = selected.unbind(1)
-        width = 1 if imagination else horizon
-        times = order[t[:, None]+torch.arange(width, device=self.device)[None]]
-        envs = e[:, None].expand(-1, width)
-        result = {name: value[times, envs].to(device) for name, value in self.fields.items()
-                  if keys is None or name in keys}
-        result["env_id"] = e.to(device)
-        return result
+    def _gather(self, times, envs, device, fields=None):
+        names = (*self.fields, *self.parameters) if fields is None else fields
+        ids = self.fields["parameter_id"][times, envs]
+        return {name: (self.fields[name][times, envs] if name in self.fields
+                       else self.parameters[name][ids]).to(device) for name in names}
 
-    def sample_masked(self, batch_size, horizon=8, *, partition="all", keys=None, device=None):
-        """Sample windows with loss masks; stop at reset/clip/layout/push.
-
-        Terminal transitions remain useful even if fewer than eight real steps
-        survive. Later entries are masked rather than stitched to a new episode.
-        """
+    def sample_sequences(self, batch_size, horizon, *, valid_starts=None, device=None, fields=None):
+        """先均匀抽环境，再均匀抽完整合法窗口；末步允许终止。"""
         if self.size < horizon:
-            raise RuntimeError("Not enough collected ticks for the requested window")
-        cache_key = (horizon, partition)
-        if cache_key not in self._masked_start_cache:
-            order = self.order()
-            candidates = order[:self.size-horizon+1]
-            clip = self.fields["current/clip"][candidates]
-            layout = self.fields["current/terrain"][candidates]
-            train, val = heldout_masks(clip, layout)
-            allowed = train if partition == "train" else val if partition == "validation" else torch.ones_like(train)
-            starts = allowed.nonzero()
-            if not len(starts):
-                raise RuntimeError("No masked replay starts in partition")
-            self._masked_start_cache[cache_key] = (order, starts)
-        order, starts = self._masked_start_cache[cache_key]
-        chosen = starts[torch.randint(len(starts), (batch_size,), device=self.device)]
-        time, env = chosen.unbind(1)
-        index = order[time[:, None]+torch.arange(horizon, device=self.device)[None]]
-        slots = env[:, None].expand(-1, horizon)
-        fields = {name: self.fields[name][index, slots] for name in
-            ("current/episode", "current/clip", "current/terrain", "current/frame", "next/terminated", "next/truncated")}
-        valid = torch.ones((batch_size, horizon), dtype=torch.bool, device=self.device)
-        for name in ("current/episode", "current/clip", "current/terrain"):
-            valid &= fields[name] == fields[name][:, :1]
-        valid &= fields["current/frame"] == fields["current/frame"][:, :1]+torch.arange(horizon, device=self.device)[None]
-        done = fields["next/terminated"].bool() | fields["next/truncated"].bool()
-        valid[:, 1:] &= ~done[:, :-1]
-        valid[:, 1:] &= self.fields[CONTINUITY_FIELD][index[:, 1:], slots[:, 1:]]
-        mask = valid.float().cumprod(1)
-        target_device = self.device if device is None else device
-        result = {name: value[index, slots].to(target_device) for name,value in self.fields.items()
-                  if keys is None or name in keys}
-        result["mask"] = mask.to(target_device)
-        result["env_id"] = env.to(target_device)
-        return result
+            raise ValueError("Not enough replay ticks for the requested window")
+        order = self.order()
+        candidates = order[:self.size-horizon+1]
+        # 窗口内部不能跨回合、推扰或参考切换，且所有状态目标均有效。
+        state_valid = self.fields["state_valid"][order]
+        ended = self.fields["terminated"][order] | self.fields["truncated"][order]
+        breaks = ~self.fields["continuous"][order][1:] | ended[:-1] | ~state_valid[:-1]
+        prefix = torch.cat((torch.zeros(1, self.num_envs, dtype=torch.long, device=self.device),
+                            breaks.cumsum(0)), 0)
+        allowed = (prefix[horizon-1:] == prefix[:len(candidates)]) & state_valid[horizon-1:]
+        if valid_starts is not None:
+            allowed &= valid_starts.to(self.device)[candidates]
+        counts = allowed.cumsum(0)
+        total = counts[-1]
+        device = self.device if device is None else device
+        # CPU 存储仍使用训练设备的随机流，只传回选中的小批索引。
+        e = torch.multinomial((total > 0).float().to(device), batch_size, replacement=True).to(self.device)
+        rank = (torch.rand(batch_size, device=device).to(self.device) * total[e]).long()
+        t = torch.searchsorted(counts.T[e].contiguous(), rank[:, None], right=True).squeeze(1)
+        times = order[t[:, None]+torch.arange(horizon, device=self.device)]
+        envs = e[:, None].expand(-1, horizon)
+        if fields is not None:
+            fields = tuple(dict.fromkeys((*fields, "continuous", "state_valid", "terminated", "truncated")))
+        batch = self._gather(times, envs, device, fields)
+        valid = batch["continuous"].clone()
+        valid[:, 0] = True
+        valid[:, 1:] &= batch["state_valid"][:, :-1] & ~batch["terminated"][:, :-1] & ~batch["truncated"][:, :-1]
+        batch["mask"] = valid.float().cumprod(1)
+        return batch
+
+    def sample_starts(self, batch_size, valid_starts, *, device=None, fields=None):
+        """合法性由任务层提供；只在已写入的数据中均匀采样。"""
+        order = self.order()
+        starts = valid_starts.to(self.device)[order].nonzero()
+        device = self.device if device is None else device
+        selected = torch.randint(len(starts), (batch_size,), device=device).to(self.device)
+        t, e = starts[selected].unbind(1)
+        return self._gather(order[t], e, device, fields)
+
+    @property
+    def bytes(self):
+        return sum(value.numel()*value.element_size()
+                   for value in (*self.fields.values(), *self.parameters.values()))
 
     def state_dict(self):
-        return {"capacity": self.capacity, "num_envs": self.num_envs, "cursor": self.cursor,
-                "size": self.size, "fields": self.fields, "immutable_fields": sorted(self.immutable_fields)}
+        return dict(capacity=self.capacity, num_envs=self.num_envs, dimensions=self.dimensions,
+                    cursor=self.cursor, size=self.size, fields=self.fields, parameters=self.parameters)
 
     def load_state_dict(self, state):
-        if state["capacity"] != self.capacity or state["num_envs"] != self.num_envs:
-            raise ValueError("Replay shape mismatch on resume")
-        if "immutable_fields" not in state:
-            raise ValueError("Replay checkpoint lacks its immutable_fields schema")
-        fields = state["fields"]
-        if state["size"]:
-            if CONTINUITY_FIELD not in fields:
-                raise ValueError("Replay checkpoint lacks recorded physical continuity")
-            continuity = fields[CONTINUITY_FIELD]
-            if continuity.dtype != torch.bool or continuity.shape != (self.capacity,self.num_envs):
-                raise ValueError("Replay checkpoint has invalid physical continuity labels")
-        immutable_fields = frozenset(state["immutable_fields"])
-        for name,value in fields.items():
-            if name in immutable_fields and (value.shape[:2] != (self.capacity,self.num_envs) or value.stride(0) != 0):
-                raise ValueError(f"Immutable replay field must use a broadcast time axis: {name}")
-        self._masked_start_cache.clear()
+        # CPU 恢复接管已加载的张量，避免复制整份回放；调用方不再修改 payload。
         self.cursor, self.size = state["cursor"], state["size"]
-        self.immutable_fields = immutable_fields
-        self.fields, self._immutable_bases = {}, {}
-        for name, value in fields.items():
-            if name in self.immutable_fields:
-                key = name.partition("/")[2] or name
-                first = value[0]
-                if key not in self._immutable_bases:
-                    self._immutable_bases[key] = first.to(self.device).clone()
-                base = self._immutable_bases[key]
-                require_finite((base == first.to(self.device)).all(), f"Checkpoint static aliases disagree: {name}")
-                self.fields[name] = base[None].expand(self.capacity, *base.shape)
-            else:
-                self.fields[name] = value.to(self.device)
-
-
-def imagination_batch(replay, task, com, size, horizon):
-    keys = {"current/"+name for name in ("state", "frame", "action", "env_origin", "context",
-        "default_dof_pos",
-        "relative_body_target_pos", "relative_body_target_quat")}
-    sampled = replay.sample(size, horizon, partition="all", imagination=True,
-        valid_imagination_start=task.valid_imagination_start, max_episode_steps=task.max_episode_steps,
-        device=task.device, keys=keys)
-    current = {k: v[:, 0] for k,v in select_fields(sampled, "current/").items()}
-    return {"state": current["state"], "frame": current["frame"], "previous_action": current["action"],
-        "origins": current["env_origin"], "context": model_context(current),
-        "default_dof_pos": current["default_dof_pos"], "com_offsets": com[sampled["env_id"]],
-        "relative_target_pos": current["relative_body_target_pos"],
-        "relative_target_quat": current["relative_body_target_quat"]}
+        for name, storage in self.fields.items():
+            self.fields[name] = state["fields"][name].to(self.device).view_as(storage)
+        self.parameters = {name: value.to(self.device) for name, value in state["parameters"].items()}

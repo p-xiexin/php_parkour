@@ -1,161 +1,155 @@
-"""Independent complete pinned WorldModel, including original BCE training code.
-
-Retained source files execute unchanged. The only test shims replace optional
-mjlab math primitives and supply the PHP/box task boundary, without importing
-our production quaternion, StateSpec, dynamics or termination implementation.
-"""
-import ast
-import importlib.util
-from pathlib import Path
-import sys
-import types
+"""Compare with official SuperMimic generalized-coordinate dynamics."""
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from wbt_training.supermimic.world_model import WorldModel,vector_quat
+from wbt_training.supermimic.geometry import vector_quat
+from wbt_training.supermimic.world_model import WorldModel, to_reference_state
 
 
+# Official abc124c1bd5976341034668af3d12c087f2f1f55:
+# src/supermimic/representations.py, GenCoordRepresentation.apply_prediction.
+# Its method is copied below; independent matrix primitives avoid sharing the
+# production quaternion implementation in the numerical/gradient comparison.
 def _matrix(q):
-    w,x,y,z=F.normalize(q,dim=-1).unbind(-1)
-    return torch.stack((1-2*(y*y+z*z),2*(x*y-w*z),2*(x*z+w*y),
-        2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x),
-        2*(x*z-w*y),2*(y*z+w*x),1-2*(x*x+y*y)),-1).reshape(*q.shape[:-1],3,3)
+    w, x, y, z = F.normalize(q, dim=-1).unbind(-1)
+    return torch.stack((1-2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y),
+        2*(x*y+w*z), 1-2*(x*x+z*z), 2*(y*z-w*x),
+        2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)), -1).reshape(*q.shape[:-1], 3, 3)
 
 
-def _multiply(a,b):
-    aw,ax,ay,az=a.unbind(-1);bw,bx,by,bz=b.unbind(-1)
-    return torch.stack((aw*bw-ax*bx-ay*by-az*bz,aw*bx+ax*bw+ay*bz-az*by,
-        aw*by-ax*bz+ay*bw+az*bx,aw*bz+ax*by-ay*bx+az*bw),-1)
+def quat_apply(q, v):
+    return (_matrix(q) @ v.unsqueeze(-1)).squeeze(-1)
 
 
-def _apply(q,v):return (_matrix(q)@v.unsqueeze(-1)).squeeze(-1)
-def _inverse_apply(q,v):return (_matrix(q).transpose(-1,-2)@v.unsqueeze(-1)).squeeze(-1)
-def _conjugate(q):return q*q.new_tensor([1.,-1.,-1.,-1.])
-
-def _unexercised(*args,**kwargs):
-    raise AssertionError('The complete model oracle used an unexpected extra mjlab primitive')
+def quat_apply_inverse(q, v):
+    return (_matrix(q).transpose(-1, -2) @ v.unsqueeze(-1)).squeeze(-1)
 
 
-def _extract_function(path,name,namespace):
-    node=next(n for n in ast.walk(ast.parse(path.read_text())) if isinstance(n,ast.FunctionDef) and n.name==name)
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[node],type_ignores=[])),str(path),'exec'),namespace)
-    return namespace[name]
+def quat_integrate(q, omega_w, dt):
+    # Left-multiply the world-frame angular increment as a quaternion matrix.
+    theta = omega_w.norm(dim=-1, keepdim=True)*dt
+    xyz = omega_w*(dt*.5)*torch.sinc(theta/(2*torch.pi))
+    w = torch.cos(theta*.5)
+    x, y, z = xyz.unbind(-1)
+    w = w.squeeze(-1)
+    left = torch.stack((w, -x, -y, -z, x, w, -z, y,
+                        y, z, w, -x, z, -y, x, w), -1).reshape(*q.shape[:-1], 4, 4)
+    return F.normalize((left @ q.unsqueeze(-1)).squeeze(-1), dim=-1)
 
 
-@pytest.fixture(scope='module')
-def reference():
-    root=Path(__file__).resolve().parents[1]/'reference/yhx1203-supermimic-parkour'
-    assert 'f398519453a25b3f10722626b7356266d8b7f875' in (root/'REVISION').read_text()
-    names=['mjlab','mjlab.utils','mjlab.utils.lab_api','mjlab.utils.lab_api.math']
-    previous={name:sys.modules.get(name) for name in names}
-    for name in names:sys.modules[name]=types.ModuleType(name)
-    primitive=sys.modules[names[-1]]
-    for name in ['matrix_from_quat','quat_apply','quat_apply_inverse','quat_conjugate','quat_error_magnitude',
-                 'quat_from_angle_axis','quat_inv','quat_mul','yaw_quat']:
-        setattr(primitive,name,{'matrix_from_quat':_matrix,'quat_apply':_apply,'quat_apply_inverse':_inverse_apply,
-            'quat_conjugate':_conjugate,'quat_inv':_conjugate,'quat_mul':_multiply}.get(name,_unexercised))
-    package='_pinned_yhx_complete_world_test';pkg=types.ModuleType(package);pkg.__path__=[str(root)];sys.modules[package]=pkg
-    core=types.ModuleType(package+'.core');core.__path__=[str(root/'core')];sys.modules[core.__name__]=core
-    modules={}
-    def load(name,path):
-        spec=importlib.util.spec_from_file_location(package+'.'+name,path)
-        mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod;spec.loader.exec_module(mod);modules[name]=mod
-        return mod
-    try:
-        for name in ['rotations','state_spec','dynamics']:load('core.'+name,root/'core'/f'{name}.py')
-        rotations=load('rotations',root/'rotations.py')
-        mdp=types.ModuleType(package+'.mdp');mdp.NUM_J=29;mdp.XI_DIM=33
-        mdp.__dict__.update(torch=torch,yaw_mat=rotations.yaw_mat,mat_to_6d=rotations.mat_to_6d,quat_to_mat=rotations.quat_to_mat)
-        for name in ['terrain_features','normalize_xi']:_extract_function(root/'mdp.py',name,mdp.__dict__)
-        sys.modules[mdp.__name__]=mdp;modules['mdp']=mdp
-        load('networks',root/'networks.py')
-    finally:
-        for name,value in previous.items():
-            if value is None:sys.modules.pop(name,None)
-            else:sys.modules[name]=value
-    modules['root']=root
-    return modules
+def decompose_rep_state(state):
+    return state[..., :1], state[..., 1:4], state[..., 4:7], state[..., 7:10], state[..., 10:39], state[..., 39:]
 
 
-def _source_state(x):
-    q=torch.cat((x[...,6:7],x[...,3:6]),-1)
-    return x[...,:3],_matrix(q),x[...,7:10],x[...,10:13],x[...,13:42],x[...,42:]
+def _canonical(state):
+    q = torch.cat((state[..., 6:7], state[..., 3:6]), -1)
+    gravity = torch.zeros_like(state[..., 7:10])
+    gravity[..., 2] = -1
+    return torch.cat((state[..., 2:3], quat_apply_inverse(q, gravity),
+        quat_apply_inverse(q, state[..., 7:10]), quat_apply_inverse(q, state[..., 10:13]), state[..., 13:]), -1)
 
 
-def _flatten_source(S,rotations,php=True):
-    p,R,v,w,q,qd=S;quat=rotations.mat_to_quat(R)
-    if php:quat=torch.cat((quat[...,1:],quat[...,:1]),-1)
-    return torch.cat((p,quat,v,w,q,qd),-1)
+def _official_step(self, aux_state: torch.Tensor, curr_rep_state: torch.Tensor, prediction: torch.Tensor, dt: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Semi-implicit joint-space integration of accel-level predictions.
+
+    The network output is ``[Δv_b, Δw_b, Δvj]`` in the CURRENT root
+    frame; ``qj`` integrates the joint velocities, the root pose
+    integrates the twist, and ``z``/``g_b`` are derived from the
+    integrated pose, so every prediction maps to a kinematically
+    consistent state. Pose updates weight the delta by ``substep_coeff``
+    to match how the sim composes its substeps; velocity states advance
+    by the full delta.
+    """
+    N = self.num_joints
+    c = self.substep_coeff
+    _, _, v_b, w_b, qj, vj = decompose_rep_state(curr_rep_state)
+    dv_b = prediction[..., 0:3]
+    dw_b = prediction[..., 3:6]
+    dvj = prediction[..., 6:6 + N]
+    next_v_cur = v_b + dv_b
+    next_w_cur = w_b + dw_b
+    next_vj = vj + dvj
+    next_qj = qj + (vj + c * dvj) * dt
+    root_pos = aux_state[..., :3]
+    root_quat = aux_state[..., 3:7]
+    v_global = quat_apply(root_quat, next_v_cur)
+    w_global = quat_apply(root_quat, next_w_cur)
+    v_pose = quat_apply(root_quat, v_b + c * dv_b)
+    w_pose = quat_apply(root_quat, w_b + c * dw_b)
+    next_root_pos = root_pos + v_pose * dt
+    next_root_quat = quat_integrate(root_quat, w_pose, dt)
+    next_v_b = quat_apply_inverse(next_root_quat, v_global)
+    next_w_b = quat_apply_inverse(next_root_quat, w_global)
+    world_down = torch.zeros_like(v_global)
+    world_down[..., 2] = -1.0
+    next_g_b = quat_apply_inverse(next_root_quat, world_down)
+    next_aux = torch.cat([next_root_pos, next_root_quat], dim=-1)
+    next_rep = torch.cat([next_root_pos[..., 2:3], next_g_b, next_v_b, next_w_b, next_qj, next_vj], dim=-1)
+    return (next_aux, next_rep)
 
 
-def _proxy_errors(x):
-    # Shared task-interface fixture: only state->three errors is supplied by the
-    # adapter; complete source and production WorldModels compute their own head.
-    position=x[...,:3].norm(dim=-1)
-    tilt=(1-2*(x[...,3].square()+x[...,4].square())-.9).abs()
-    ee=x[...,13:19].reshape(*x.shape[:-1],2,3).norm(dim=-1).amax(-1)
-    return torch.stack((position,tilt,ee),-1)
+def _physical_output(aux, rep):
+    return torch.cat((aux[..., :3], _matrix(aux[..., 3:7]).flatten(-2),
+        quat_apply(aux[..., 3:7], rep[..., 4:7]), quat_apply(aux[..., 3:7], rep[..., 7:10]), rep[..., 10:]), -1)
 
 
-@pytest.mark.parametrize('boxes',[0,3,15])
-def test_complete_original_world_model_values_bce_and_all_input_gradients(reference,boxes):
-    torch.manual_seed(623);rotations=reference['rotations'];mdp=reference['mdp']
-    nominal=torch.linspace(-.3,.2,29);scales=torch.linspace(.7,1.3,29);thresholds=(.4,.7,.35)
-    model=WorldModel(71,29,13*boxes,33,hidden=(32,24),nominal_dof_pos=nominal.tolist(),
-        action_scales=scales.tolist(),termination_thresholds=thresholds)
-    with torch.no_grad():model.dynamics.mlp.net[-1].weight.normal_(std=.02);model.dynamics.mlp.net[-1].bias.normal_(std=.01)
-    original=reference['networks'].WorldModel(terrain_dim=13*boxes,hidden=(32,24),termination_thresholds=thresholds)
-    original.dynamics.load_state_dict(model.dynamics.state_dict())
-    original.term_head.load_state_dict(model.term_head.state_dict())
-    state=torch.randn(6,71)*.3;state[:,2]+=.9;state[:,3:7]=vector_quat(torch.randn(6,3)*.5)
-    state[0,3:7]*=-1
-    target=torch.randn(6,29)*.3;context=torch.randn(6,33)*.002;context[:,0]+=.75
-    raw_boxes=torch.randn(6,boxes,10)*.3
-    if boxes:
-        raw_boxes[...,2]+=.8;raw_boxes[...,3:7]=F.normalize(torch.randn(6,boxes,4),dim=-1);raw_boxes[...,7:]=raw_boxes[...,7:].abs()+.1
-        raw_boxes[:,-1,2]=-50;raw_boxes[:,-1,7:]=0
-    for x in (state,target,raw_boxes,context):x.requires_grad_(True)
-    S=_source_state(state);xi=torch.cat((context[:,:1],-context[:,1:30],context[:,30:],raw_boxes.flatten(-2)),-1)
-    xi_normalized=mdp.normalize_xi(xi);action=(target-(nominal+context[:,1:30]))/scales
-    terrain=mdp.terrain_features(S,xi_normalized)
-    torch.testing.assert_close(model.inputs(state,target,terrain,context),original.inputs(S,action,xi_normalized),atol=5e-7,rtol=3e-6)
-    expected_S=original.step(S,action,xi_normalized);expected=_flatten_source(expected_S,rotations)
-    actual=model(state,target,terrain,context)
-    torch.testing.assert_close(actual,expected,atol=7e-7,rtol=5e-6)
-    errors=torch.randn(6,3,requires_grad=True)*.3
-    expected_logits=original.termination_logits(tuple(errors.unbind(-1)));actual_logits=model.termination_logits(errors)
-    torch.testing.assert_close(actual_logits,expected_logits,atol=0,rtol=0)
-    expected_head_grad,=torch.autograd.grad(expected_logits.sum(),errors,retain_graph=True)
-    actual_head_grad,=torch.autograd.grad(actual_logits.sum(),errors,retain_graph=True)
-    torch.testing.assert_close(actual_head_grad,expected_head_grad,atol=0,rtol=0)
-    labels=torch.tensor([0.,1.,0.,0.,1.,1.])
-    expected_bce=F.binary_cross_entropy_with_logits(original.termination_logits(tuple(_proxy_errors(expected).unbind(-1))),labels)
-    actual_bce=F.binary_cross_entropy_with_logits(model.termination_logits(_proxy_errors(actual)),labels)
-    torch.testing.assert_close(actual_bce,expected_bce,atol=1e-7,rtol=1e-6)
-    weights=torch.randn_like(actual)
-    inputs=(state,target,raw_boxes,context)
-    expected_grads=torch.autograd.grad((expected*weights).sum()+expected_bce,inputs,retain_graph=True)
-    actual_grads=torch.autograd.grad((actual*weights).sum()+actual_bce,inputs,retain_graph=True)
-    for a,b in zip(actual_grads,expected_grads):
-        assert torch.isfinite(a).all();torch.testing.assert_close(a,b,atol=4e-6,rtol=5e-5)
-    # Execute the original nested _wm_err unchanged, not a recreated loss formula.
-    def unflatten(x):
-        return x[...,:3],rotations.quat_to_mat(x[...,3:7]),x[...,7:10],x[...,10:13],x[...,13:42],x[...,42:]
-    original_task=types.SimpleNamespace(termination_errors=lambda S,f:tuple(_proxy_errors(_flatten_source(S,rotations)).unbind(-1)))
-    namespace={'torch':torch,'wm':original,'unflatten_state':unflatten,'mdp':original_task,
-        'motion':types.SimpleNamespace(clip_id=torch.zeros(100,dtype=torch.long),clip_end=torch.tensor([99]))}
-    wm_err=_extract_function(reference['root']/'train.py','_wm_err',namespace)
-    truth=state.detach().clone();truth[...,:3]+=.01;truth[...,7:]+=.02
-    source_truth=_flatten_source(_source_state(truth),rotations,php=False).reshape(2,3,71)
-    shape_S=tuple(x.reshape(2,3,*x.shape[1:]) for x in expected_S)
-    mask=torch.tensor([[1.,1.,0.],[1.,0.,0.]])
-    expected_loss,_,_=wm_err(shape_S,source_truth,mask,torch.arange(6).reshape(2,3),labels.reshape(2,3))
-    sq=model.state_error(actual,truth).square().sum(-1).reshape(2,3)
-    bce=F.binary_cross_entropy_with_logits(model.termination_logits(_proxy_errors(actual)),labels,reduction='none').reshape(2,3)
-    actual_loss=((sq+bce)*mask).sum()/mask.sum()
-    torch.testing.assert_close(actual_loss,expected_loss,atol=4e-6,rtol=2e-5)
-    actual_grad,=torch.autograd.grad(actual_loss,target,retain_graph=True)
-    expected_grad,=torch.autograd.grad(expected_loss,target)
-    torch.testing.assert_close(actual_grad,expected_grad,atol=4e-6,rtol=4e-5)
+def _php_physical(state):
+    q = torch.cat((state[..., 6:7], state[..., 3:6]), -1)
+    return torch.cat((state[..., :3], _matrix(q).flatten(-2), state[..., 7:]), -1)
+
+
+@pytest.mark.parametrize('boxes', [0, 3, 15])
+@pytest.mark.parametrize('decimation', [1, 4])
+def test_official_gencoord_network_integration_and_input_gradients(boxes, decimation):
+    torch.manual_seed(623)
+    model = WorldModel(13*boxes, hidden=(32, 24), decimation=decimation)
+    state = torch.randn(6, 71)*.3
+    state[:, 2] += .9
+    state[:, 3:7] = vector_quat(torch.randn(6, 3)*.5)
+    state[0, 3:7] *= -1
+    target_q = torch.randn(6, 29)*.3
+    context = torch.randn(6, 33)*.002
+    context[:, 0] += .75
+    terrain = torch.randn(6, 13*boxes)*.3
+    model.update_normalization(state[:3], target_q[:3])
+    model.update_normalization(state[3:], target_q[3:])
+    for value in (state, target_q, terrain, context):
+        value.requires_grad_(True)
+    rep = _canonical(state)
+    torch.testing.assert_close(model.canonical(to_reference_state(state)), rep, atol=3e-7, rtol=3e-6)
+    rep_norm = (rep-model.state_normalizer._mean)/(model.state_normalizer._std+.01)
+    target_norm = (target_q-model.action_normalizer._mean)/(model.action_normalizer._std+.01)
+    context_norm = torch.cat(((context[:, :1]-.75)/.45, -context[:, 1:30]/.01, context[:, 30:]/.05), -1)
+    inputs = torch.cat((rep_norm, target_norm, context_norm, terrain), -1)
+    torch.testing.assert_close(model.encode_inputs(to_reference_state(state), target_q, terrain, context),
+        inputs, atol=1e-5, rtol=3e-5)
+    # Both paths share only the learned MLP weights and empirical statistics.
+    increment = model.dynamics(inputs)
+    aux = torch.cat((state[:, :3], state[:, 6:7], state[:, 3:6]), -1)
+    config = SimpleNamespace(num_joints=29, substep_coeff=(decimation+1)/(2*decimation))
+    expected = _physical_output(*_official_step(config, aux, rep, increment, model.dt))
+    actual = _php_physical(model(state, target_q, terrain, context))
+    torch.testing.assert_close(actual, expected, atol=8e-7, rtol=6e-6)
+    weights = torch.randn_like(actual)
+    differentiated = (state, target_q, terrain, context, *model.parameters())
+    expected_grad = torch.autograd.grad((expected*weights).sum(), differentiated)
+    actual_grad = torch.autograd.grad((actual*weights).sum(), differentiated)
+    for actual_value, expected_value in zip(actual_grad, expected_grad):
+        assert torch.isfinite(actual_value).all()
+        torch.testing.assert_close(actual_value, expected_value, atol=2e-5, rtol=5e-4)
+
+
+def test_body_state_has_finite_gradient_at_vertical_pitch_and_zero_increment():
+    model = WorldModel(0, hidden=(8,))
+    state = torch.zeros(3, 71)
+    state[:, 3:7] = vector_quat(torch.tensor([[0., torch.pi/2, 0.],
+        [0., -torch.pi/2, 0.], [0., 0., 0.]]))
+    state.requires_grad_(True)
+    delta = torch.zeros(3, 35, requires_grad=True)
+    rep = model.canonical(to_reference_state(state))
+    actual = model.integrate(to_reference_state(state), delta)
+    for gradient in torch.autograd.grad(rep.sum()+actual.sum(), (state, delta)):
+        assert torch.isfinite(gradient).all()
