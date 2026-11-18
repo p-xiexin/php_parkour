@@ -7,6 +7,7 @@ import torch
 from torch import Tensor, nn
 
 from wbt_training.supermimic.optimizer import Muon, mlp_optimizers
+from wbt_training.supermimic.world_model import WorldModel
 
 
 # Frozen PyTorch v2.10.0 torch/optim/_muon.py mathematical functions; license in NOTICE.
@@ -181,6 +182,28 @@ def test_shallow_mlp_uses_adam_with_official_world_and_critic_betas():
     assert isinstance(optimizers[0], torch.optim.Adam)
     assert optimizers[0].defaults["betas"] == (0.9, 0.999)
     assert len(optimizers[0].param_groups[0]["params"]) == len(list(module.parameters()))
+
+
+def test_world_model_cnn_uses_adam_and_is_covered_once():
+    model = WorldModel(hidden=(24, 24, 16))
+    adam, muon = mlp_optimizers([model], lr=2e-4)
+    adam_ids = {id(p) for p in adam.param_groups[0]['params']}
+    cnn_ids = {id(p) for p in model.terrain_encoder.parameters()}
+    assert cnn_ids <= adam_ids
+    assert [id(p) for p in muon.param_groups[0]['params']] == [
+        id(model.dynamics[3].weight), id(model.dynamics[6].weight)]
+    all_ids = [id(p) for opt in (adam, muon) for p in opt.param_groups[0]['params']]
+    assert len(all_ids) == len(set(all_ids)) == len(list(model.parameters()))
+    state = torch.zeros(2, 71)
+    state[:, 2], state[:, 6] = .8, 1
+    heightmap = torch.randn(2, 2, 15, 23)
+    context = torch.zeros(2, 33)
+    context[:, 0] = .75
+    model(state, torch.zeros(2, 29), heightmap, context).square().mean().backward()
+    previous = [p.detach().clone() for p in model.terrain_encoder.parameters()]
+    for optimizer in (adam, muon):
+        optimizer.step()
+    assert all(not torch.equal(old, new) for old, new in zip(previous, model.terrain_encoder.parameters()))
 
 
 def test_missing_gradient_does_not_decay_or_create_momentum():

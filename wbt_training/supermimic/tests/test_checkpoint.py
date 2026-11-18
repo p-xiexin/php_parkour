@@ -99,7 +99,7 @@ def test_training_io_moves_as_one_file_without_replay(tmp_path):
 
 def exports(path):
     counters = {"teacher":"low-step","iteration":16000}
-    model_config = {"state_dim":71,"terrain_dim":195,"dt":.02}
+    model_config = {"terrain_dim":32,"heightmap_shape":[15,23],"dt":.02}
     model = {"weight":torch.tensor([1.,2.])}
     actor = {"weight":torch.tensor([3.,4.])}
     last = {"format":TRAINING_FORMAT,"world_model":model,
@@ -140,7 +140,7 @@ def test_missing_final_actor_is_not_complete(tmp_path):
 
 @pytest.mark.parametrize("fault", ["missing_parameter", "parameter_shape", "unexpected_parameter"])
 def test_native_strict_loading_rejects_broken_parameter_structure(tmp_path, fault):
-    model = WorldModel(195,hidden=(32,16))
+    model = WorldModel(hidden=(32,16))
     path = tmp_path/"world_model.pt"
     export_world_model(path,model,
         {"iteration":16000,"teacher":"locomotion","ppo_data_or_policy_used":False})
@@ -168,7 +168,7 @@ def test_learning_state_resume_preserves_state_without_accessing_physics(tmp_pat
         torch.nn.Linear(4,4), torch.nn.ELU(), torch.nn.Linear(4,2))
     critic = torch.nn.Sequential(torch.nn.Linear(3,4), torch.nn.ELU(),
         torch.nn.Linear(4,4), torch.nn.ELU(), torch.nn.Linear(4,1))
-    model=WorldModel(39,hidden=(16,16,16))
+    model=WorldModel(hidden=(16,16,16))
     actor.std = torch.nn.Parameter(torch.ones(2))
     cfg = OmegaConf.load(Path(__file__).resolve().parents[1]/"configs/teachers.yaml")
     with torch.no_grad():
@@ -285,22 +285,34 @@ def test_learning_state_resume_preserves_state_without_accessing_physics(tmp_pat
 
 @pytest.mark.parametrize('existing_model', [False, True])
 def test_world_restore_uses_saved_values_without_physics_metadata(tmp_path, existing_model):
-    source = WorldModel(39, hidden=(16,), dt=.03, decimation=6)
+    source = WorldModel(24, hidden=(16,), heightmap_shape=(17, 21), dt=.03, decimation=6)
     path = tmp_path/'world.pt'
     export_world_model(path, source, {'iteration':32, 'teacher':'flat'})
     saved = torch.load(path, weights_only=False)
     assert set(saved) == {'format','world_model','model_config','counters'}
-    target = WorldModel(39, hidden=(16,)) if existing_model else None
+    target = WorldModel(24, hidden=(16,), heightmap_shape=(17, 21)) if existing_model else None
     loaded = load_world_model(saved, target)
     if existing_model: assert loaded is target
     assert world_model_config(loaded) == world_model_config(source)
+    assert saved['model_config']['terrain_dim'] == 24
+    assert saved['model_config']['heightmap_shape'] == [17, 21]
     for name,value in source.state_dict().items():
         torch.testing.assert_close(loaded.state_dict()[name], value, rtol=0, atol=0)
     assert initialize_world_model(path, loaded) == (32, 'flat')
 
 
+def test_box_architecture_checkpoints_cannot_resume_or_transfer(tmp_path):
+    path = tmp_path/'old.pt'
+    torch.save({'format': 'php-supermimic-world-v7'}, path)
+    with pytest.raises(ValueError, match='heightmap/CNN'):
+        initialize_world_model(path, WorldModel(hidden=(8,)))
+    torch.save({'format': 'php-supermimic-training-v7'}, path)
+    with pytest.raises(ValueError, match='training checkpoint'):
+        load_training(path)
+
+
 def test_legacy_world_keys_are_not_implicitly_migrated():
-    model = WorldModel(39,hidden=(16,))
+    model = WorldModel(hidden=(16,))
     state = dict(model.state_dict())
     state['spec.err_scale'] = state.pop('err_scale')
     with pytest.raises(RuntimeError, match='Missing key'):
@@ -312,7 +324,7 @@ def test_training_save_exports_the_same_actor_and_world_parameters(tmp_path):
     runner.output = tmp_path
     runner.actor = torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.ELU(), torch.nn.Linear(4, 2))
     runner.critic = torch.nn.Linear(3, 1)
-    runner.model = WorldModel(13, hidden=(8,))
+    runner.model = WorldModel(hidden=(8,))
     runner.actor_optimizers = runner.critic_optimizers = runner.world_optimizers = []
     runner.learner = NS(state_dict=lambda: {"mean": torch.tensor(.3), "std": torch.tensor(1.7)})
     runner.sampler = return_sampler_fixture()

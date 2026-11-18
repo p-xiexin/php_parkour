@@ -13,20 +13,24 @@ from wbt_training.supermimic.world_model import WorldModel
 
 
 def test_world_prediction_loads_current_checkpoint_and_reads_nominal_com_from_robot(monkeypatch, tmp_path):
-    model = WorldModel(195, hidden=(16,))
+    model = WorldModel(hidden=(16,))
     checkpoint = tmp_path / "last.pt"
     torch.save({"world_model": model.state_dict(), "model_config": world_model_config(model),
-                "counters": {"iteration": 32000}}, checkpoint)
+                "counters": {"iteration": 32000},
+                "training_config": {"data": {"heightmap_resolution": .05, "heightmap_margin": 2.}}}, checkpoint)
     robot = NS(torso_name="torso_link", dof_names=[f"joint_{i}" for i in range(29)],
                init_state=NS(default_joint_angles={f"joint_{i}": .1 for i in range(29)}))
     real = NS(cfg=NS(robot=robot), control_dt=model.dt, default=torch.full((1, 29), .15),
-        world_geometry=(torch.zeros(1, 15, 10), torch.zeros(1, dtype=torch.long)),
+        terrain_mesh=object(), frame_layout=torch.zeros(1, dtype=torch.long),
+        command=NS(motion=NS(_body_pos_w=torch.zeros(1, 1, 3)), _root_body_index_in_motion=0),
         model=NS(geom_bodyid=np.array([0, 1]), geom_contype=np.ones(2),
                  geom_conaffinity=np.ones(2), geom_friction=np.array([[1., 0., 0.], [.75, 0., 0.]]),
                  body_ipos=np.array([[0., 0., 0.], [.002, .003, .18]])),
         mj=NS(mj_name2id=lambda *args: 1, mjtObj=NS(mjOBJ_BODY=1)),
         env=NS(simulator=NS(scene=NS(env_origins=torch.zeros(1, 3)))))
     monkeypatch.setattr(viewer, "prediction_copy", lambda selected: object())
+    monkeypatch.setattr(viewer, "prepare_heightmap", lambda *args, **kwargs:
+        (torch.zeros(1, 41, 41), torch.ones(1, 41, 41, dtype=torch.bool), torch.full((1, 2), -1.)))
     monkeypatch.setattr(viewer, "get_urdf_text_from_robot_config", lambda selected: ("robot.urdf",
         '<robot><link name="torso_link"><inertial><origin xyz=".001 .002 .15"/></inertial></link></robot>'))
     prediction = viewer.WorldPrediction(real, checkpoint)
@@ -95,7 +99,7 @@ def test_forecast_uses_closed_loop_wm_and_never_integrates_live_physics(monkeypa
 
     def geometry(current,origin,frame):
         frames.append(int(frame[0]))
-        return torch.zeros(1,195)
+        return torch.zeros(1,2,15,23)
 
     def set_state(selected,current,frame,previous):
         assert selected is preview

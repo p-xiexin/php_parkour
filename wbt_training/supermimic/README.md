@@ -19,7 +19,7 @@ Source attribution and license texts are in [NOTICE](NOTICE).
 | `imagination.py` | TensorTask feedback and ImaginedRollout trajectory expansion |
 | `environment.py` | PHP environment preset, real transitions and physical parameters |
 | `reset_sampler.py` | Return-based reset sampling and curriculum statistics |
-| `geometry.py` | Rotation math, level-batched FK, box features and ray queries |
+| `geometry.py` | Rotation math, level-batched FK, local heightmaps and ray queries |
 | `data.py` | URDF tensors, paired motion/terrain preparation and temporary PHP inputs |
 | `replay.py` | Replay storage, window/start sampling and boundary masks |
 | `checkpoint.py` | Save, restore and teacher export |
@@ -206,14 +206,23 @@ by `checkpoint.world_model_config`. Neither is part of the model's tensor path.
   widths and 35 outputs: body-frame linear/angular velocity and joint velocity
   increments. Positions, rotations and joint angles follow integration with
   `c = (decimation + 1) / (2 * decimation)`; there are no direct pose residuals.
-- World-model input: 325 values = state68 + physical PD targets29 + context33 +
-  boxes195. State68 contains height, body-frame gravity/velocities and joint
+- World-model MLP input: 162 values = state68 + physical PD targets29 + context33 +
+  terrain latent32. State68 contains height, body-frame gravity/velocities and joint
   positions/velocities. State and target normalizers update only from newly
   collected real transitions, never from sampled or imagined data.
 - Context contains friction, 29 joint calibration offsets and torso COM xyz.
-  Each of 15 oriented boxes contributes 13 features recomputed at imagined poses.
+  Terrain is a heading-aligned 15×23 heightmap at 5 cm resolution around the root
+  (x ±0.55 m, y ±0.35 m), with relative height and validity channels. Two stride-2
+  convolutions (8/16 channels) and a 64→32 MLP encode it inside the world model;
+  the encoder trains jointly with dynamics. Every imagined step queries the map
+  again at the predicted pose, retaining position and yaw gradients through bilinear
+  interpolation. Static maps come from the unchanged physical mesh, rasterized once
+  per case over the reference trajectory bounds plus a 2 m margin. Outside these
+  bounds the validity channel is zero. Original box data is used only to build the
+  physical scene, never as world-model input.
   PHP's boundary state remains 71 values, with xyzw and world-frame velocities.
-  Actor/critic architectures and single-frame observations remain unchanged.
+  Actor/critic architectures and single-frame observations remain unchanged,
+  including PHP's 17×17 height scan. Only the world model uses the new CNN.
 - Smooth termination is `sigmoid((max(error / threshold) - 1) / 0.05)`, using
   PHP's anchor-position, tilt and end-effector errors. No termination head or BCE
   is trained. The dynamics loss averages 70 channels over valid targets: root
@@ -266,10 +275,10 @@ compares physical states or interprets reference motions. `sample_sequences`
 selects complete valid windows, retaining a possible terminal final step.
 `sample_starts` consumes a task-supplied eligibility mask.
 Old replay layouts are not migrated.
-Current envelopes are `php-supermimic-training-v7` / `php-supermimic-world-v7`.
+Current envelopes are `php-supermimic-training-v8` / `php-supermimic-world-v8`.
 World-model loading uses the current model configuration and strict state-dict keys;
-legacy key migration is not performed. v6 training states use different optimizer,
-sampler and loss-scale layouts and must not resume this experiment. Subsequent
+legacy key migration is not performed. v7 weights have a different terrain input
+and no CNN, so this experiment starts from scratch. Archived results are preserved. Subsequent
 teachers can reuse compatible world-model parameters; actor, critic and optimizer start fresh.
 Checkpoints contain no environment or replay snapshot. During migration, an old
 checkpoint with `replay_snapshot` can still restore its paired replay once.
@@ -287,7 +296,9 @@ configuration; it does not require archived physical metadata in the checkpoint.
 Hydra groups settings by purpose: `env`, `data`, `model`, `train`, `optimizer`,
 `schedule`, `log`, `checkpoint` and `curriculum`. Module nodes such as
 `model.world`, `replay`, `rollout`, `learner` and `loss` are instantiated directly.
-`data.max_boxes` controls geometry; `model.world.hidden` controls network width.
+`data.max_boxes` limits the physical scene's source data; `data.heightmap_resolution`
+and `data.heightmap_margin` set map sampling and coverage. `model.world.heightmap_shape`
+sets the local image size, `terrain_dim` its CNN latent width, and `hidden` the dynamics width.
 The trainer stores one `cfg`; PHP dataclasses are retained only for environment
 integration and its checkpoint metadata.
 
@@ -309,7 +320,7 @@ normalization statistics are saved and restored explicitly. Existing archived ru
 are untouched, but old world-model schemas are no longer migrated on load.
 
 Geometry receives prepared tensors: `Kinematics(**prepare_kinematics(...))` and
-`BoxTerrain(boxes, frame_layout)`. `data.reference_scene` returns motion arrays,
+`HeightMap(*prepare_heightmap(...), frame_layout)`. `data.reference_scene` returns motion arrays,
 the mesh, box tensors and the frame-to-layout tensor directly; no runtime metadata
 serialization is involved. Production FK uses only the level-batched algorithm.
 The serial oracle lives in `tests/fk_reference.py`. `data.prepare_reference_box_terrain`

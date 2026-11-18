@@ -25,9 +25,9 @@ from .checkpoint import (
     teacher_checkpoint,
     world_model_config,
 )
-from .data import prepare_kinematics
+from .data import prepare_heightmap, prepare_kinematics
 from .environment import TransitionCapture, kinematic_com, physical_context33
-from .geometry import BoxTerrain, Kinematics, TerrainScanner
+from .geometry import HeightMap, Kinematics, TerrainScanner
 from .imagination import TensorTask
 from .logger import MetricLogger
 from .reset_sampler import ReturnQualitySampler
@@ -120,13 +120,20 @@ class Trainer:
                 rotation = trimesh.transformations.quaternion_matrix(box[[6, 3, 4, 5]])[:3, :3]
                 if not trimesh.util.allclose(rotation, np.eye(3), atol=1e-6):
                     np.random.random((9, 3))
-        world_geometry = BoxTerrain(boxes, case_ids).to(self.env.device)
+        # 静态地形只栅格化一次；模型展开时按预测位姿查询局部高程图。
+        heights, valid, origins = prepare_heightmap(
+            mesh, self.cmd.motion._body_pos_w[:, self.cmd._root_body_index_in_motion], case_ids,
+            resolution=self.cfg.data.heightmap_resolution, margin=self.cfg.data.heightmap_margin,
+        )
+        world_geometry = HeightMap(
+            heights, valid, origins, case_ids, resolution=self.cfg.data.heightmap_resolution,
+            shape=tuple(self.cfg.model.world.heightmap_shape),
+        ).to(self.env.device)
         self.task = TensorTask(self.env, fk, scanner, world_geometry)
         com_b = kinematic_com(self.env, self.task.kinematics)
         # 动力学输入真实 PD 目标；积分系数取自 Isaac 控制子步数。
         self.model = instantiate(
             self.cfg.model.world,
-            terrain_dim=self.cfg.data.max_boxes * 13,
             _convert_="all",
             dt=float(self.env.dt),
             decimation=self.env_config.simulator.config.sim.control_decimation_steps,

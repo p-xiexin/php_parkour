@@ -228,7 +228,8 @@ def test_setup_registers_fresh_parameters_after_reset(monkeypatch, tmp_path):
         cmd = NS(
             adaptive_timesteps_sampler=None,
             tracked_body_indexes=list(range(14)),
-            motion=NS(motion_ends=torch.tensor([False, False, True])),
+            motion=NS(motion_ends=torch.tensor([False, False, True]), _body_pos_w=torch.zeros(3, 1, 3)),
+            _root_body_index_in_motion=0,
         )
         names = [str(i) for i in range(29)]
         env = NS(
@@ -257,7 +258,8 @@ def test_setup_registers_fresh_parameters_after_reset(monkeypatch, tmp_path):
         monkeypatch.setattr(trainer, "prepare_kinematics", lambda *args: {})
         monkeypatch.setattr(trainer, "Kinematics", lambda **kwargs: NS(to=lambda device: task.kinematics))
         monkeypatch.setattr(trainer, "TerrainScanner", lambda *args: NS(to=lambda device: None))
-        monkeypatch.setattr(trainer, "BoxTerrain", lambda *args: NS(to=lambda device: None))
+        monkeypatch.setattr(trainer, "prepare_heightmap", lambda *args, **kwargs: (None, None, None))
+        monkeypatch.setattr(trainer, "HeightMap", lambda *args, **kwargs: NS(to=lambda device: None))
         monkeypatch.setattr(trainer, "TensorTask", lambda *args: task)
         env.simulator._robot = NS(body_names=[str(i) for i in range(32)])
         env.simulator.body_ids = range(32)

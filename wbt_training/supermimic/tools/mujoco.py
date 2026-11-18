@@ -122,12 +122,12 @@ class MujocoTeacher:
         command=MotionCommand.__new__(MotionCommand)
         motion_cfg=cfg.command.setup_terms["motion_command"].params["motion_config"]
         command.motion_cfg=View(**motion_cfg) if isinstance(motion_cfg,dict) else motion_cfg
-        motion_data, mesh, boxes, frame_layout = reference_scene(cfg)
+        motion_data, mesh, _, frame_layout = reference_scene(cfg)
         command.motion = reference_motion(motion_data, aliases, cfg.robot.dof_names)
         # Preserve the fp32 world vertices used by Isaac, then work in fp64.
         mesh.vertices = np.asarray(mesh.vertices, dtype=np.float32).astype(np.float64)
         components = mesh.split(only_watertight=False)
-        self.world_geometry = (boxes, frame_layout)
+        self.terrain_mesh, self.frame_layout = mesh, frame_layout
         motion=command.motion
         command.ref_body_index=self.names.index(command.motion_cfg.body_name_ref[0])
         command.tracked_body_indexes=torch.tensor([self.names.index(n) for n in command.motion_cfg.body_names_to_track])

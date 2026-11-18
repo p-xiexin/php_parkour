@@ -1,4 +1,4 @@
-"""旋转、刚体运动学、箱体特征与射线查询。"""
+"""旋转、刚体运动学、高程图与射线查询。"""
 from __future__ import annotations
 
 import math
@@ -90,52 +90,53 @@ class Kinematics(nn.Module):
         return p_w, quat_wb, v_w, omega_w
 
 
-class BoxTerrain(nn.Module):
-    """boxes[C,K,10]：中心、xyzw 四元数、完整尺寸；零尺寸表示填充。
+class HeightMap(nn.Module):
+    """静态地形栅格 → 本体周围高度差与有效性；局部图只随 yaw 转动。"""
 
-    frame_layout[T] 把参考帧映射到场景，原点偏移只作用于有效箱体。
-    """
-
-    def __init__(self, boxes, frame_layout):
+    def __init__(self, heights, valid, origins, frame_layout, resolution=.05, shape=(15, 23)):
         super().__init__()
-        self.register_buffer("boxes", boxes)
-        self.register_buffer("valid", (boxes[..., 7:] > 0).all(-1))
+        self.register_buffer("heights", heights)
+        self.register_buffer("valid", valid)
+        self.register_buffer("origins", origins)
         self.register_buffer("frame_layout", frame_layout)
-        self.max_boxes = boxes.shape[1]
-        self.feature_dim = 13*self.max_boxes
+        self.resolution, self.shape = resolution, tuple(shape)
+        y = (torch.arange(shape[0], dtype=heights.dtype)-(shape[0]-1)/2)*resolution
+        x = (torch.arange(shape[1], dtype=heights.dtype)-(shape[1]-1)/2)*resolution
+        y, x = torch.meshgrid(y, x, indexing="ij")
+        self.register_buffer("offsets", torch.stack((x, y), -1).flatten(0, 1))
 
-    def forward(self, state, origins, frames):
-        # 按参考帧选择箱体，再叠加环境原点；填充箱体不平移。
-        layout = self.frame_layout.index_select(0, frames.flatten().long())
-        boxes = self.boxes.index_select(0, layout).reshape(*frames.shape, self.max_boxes, 10)
-        valid = self.valid.index_select(0, layout).reshape(*frames.shape, self.max_boxes, 1)
-        p_origin_w = torch.broadcast_to(origins, (*frames.shape, 3))
-        p_box_w = torch.where(valid, boxes[..., :3]+p_origin_w[..., None, :], boxes[..., :3])
-        boxes = torch.cat((p_box_w, boxes[..., 3:]), -1)
-
-        # 转到机器人 heading 坐标系，拼接中心、旋转前两列、尺寸和有效标记。
-        quat_wb_norm = torch.nn.functional.normalize(state[..., 3:7], dim=-1)
+    def forward(self, state, env_origins, frames):
+        batch_shape = state.shape[:-1]
+        s = state.reshape(-1, state.shape[-1])
+        p_env_w = env_origins.expand(*batch_shape, 3).reshape(-1, 3)
+        ids = self.frame_layout[frames.expand(batch_shape).reshape(-1).long()]
+        quat_wb_norm = torch.nn.functional.normalize(s[:, 3:7], dim=-1)
         x, y, z, w = quat_wb_norm.unbind(-1)
         yaw = torch.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))
-        cos_yaw, sin_yaw = yaw.cos()[..., None], yaw.sin()[..., None]
-        dp_w = boxes[..., :3]-state[..., None, :3]
-        p_box_h = torch.stack((cos_yaw*dp_w[..., 0]+sin_yaw*dp_w[..., 1],
-                                    -sin_yaw*dp_w[..., 0]+cos_yaw*dp_w[..., 1], dp_w[..., 2]), -1)
-        quat_box_wb_norm = torch.nn.functional.normalize(boxes[..., 3:7], dim=-1)
-        x, y, z, w = quat_box_wb_norm.unbind(-1)
-        R_box_wb = torch.stack((
-            1-2*(y*y+z*z), 2*(x*y-w*z), 2*(x*z+w*y),
-            2*(x*y+w*z), 1-2*(x*x+z*z), 2*(y*z-w*x),
-            2*(x*z-w*y), 2*(y*z+w*x), 1-2*(x*x+y*y)), -1).reshape(*quat_box_wb_norm.shape[:-1], 3, 3)
-        R_box_hb = torch.stack((
-            cos_yaw[..., None]*R_box_wb[..., 0, :]+sin_yaw[..., None]*R_box_wb[..., 1, :],
-            -sin_yaw[..., None]*R_box_wb[..., 0, :]+cos_yaw[..., None]*R_box_wb[..., 1, :],
-            torch.broadcast_to(R_box_wb[..., 2, :], p_box_h.shape)), -2)
-        box_size = torch.broadcast_to(boxes[..., 7:], p_box_h.shape)
-        valid = (box_size > 0).all(-1, keepdim=True).to(p_box_h.dtype)
-        z_terrain = torch.cat((p_box_h*valid,
-            R_box_hb[..., :, :2].flatten(-2)*valid, box_size*valid, valid), -1)
-        return z_terrain.flatten(-2)
+        c, sn = yaw.cos()[:, None], yaw.sin()[:, None]
+        dx, dy = self.offsets.unbind(-1)
+        xy = torch.stack((c*dx-sn*dy, sn*dx+c*dy), -1)
+        xy = xy+s[:, None, :2]-p_env_w[:, None, :2]
+        uv = (xy-self.origins[ids, None])/self.resolution
+
+        # 只取四邻点；不把整张场景图广播到训练 batch。
+        rows, cols = self.heights.shape[-2:]
+        ij = uv.floor().long()
+        wx, wy = (uv-ij).unbind(-1)
+        x0, y0 = ij.unbind(-1)
+        x1, y1 = (x0+1).clamp(0, cols-1), (y0+1).clamp(0, rows-1)
+        x0, y0 = x0.clamp(0, cols-1), y0.clamp(0, rows-1)
+        indices = torch.stack((y0*cols+x0, y0*cols+x1, y1*cols+x0, y1*cols+x1), -1)
+        indices = indices+ids[:, None, None]*(rows*cols)
+        weights = torch.stack(((1-wx)*(1-wy), wx*(1-wy), (1-wx)*wy, wx*wy), -1)
+        weights = weights*self.valid.flatten()[indices]
+        coverage = weights.sum(-1)
+        height = (weights*self.heights.flatten()[indices]).sum(-1)
+        inside = (uv[..., 0]>=0)&(uv[..., 0]<=cols-1)&(uv[..., 1]>=0)&(uv[..., 1]<=rows-1)
+        visible = inside & (coverage>=1-1e-6)
+        h_rel = torch.where(visible, height+p_env_w[:, 2, None]-s[:, 2, None], 0.)
+        valid = visible.to(height.dtype)
+        return torch.stack((h_rel, valid), 1).reshape(*batch_shape, 2, *self.shape)
 
 
 class TerrainScanner(nn.Module):

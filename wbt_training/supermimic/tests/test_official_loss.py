@@ -35,7 +35,7 @@ def official_loss(predicted, target):
 @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
 def test_official_70_channel_formula_and_state_gradients(dtype):
     generator = torch.Generator().manual_seed(409)
-    model = WorldModel(0, hidden=(8,)).to(dtype=dtype)
+    model = WorldModel(hidden=(8,)).to(dtype=dtype)
     predicted = torch.randn(2, 3, 71, generator=generator, dtype=dtype).requires_grad_(True)
     target = torch.randn(2, 3, 71, generator=generator, dtype=dtype).requires_grad_(True)
     error = model.state_error(predicted, target)
@@ -54,7 +54,7 @@ def test_official_70_channel_formula_and_state_gradients(dtype):
 
 @pytest.mark.parametrize('index, nominal', [(0, .01), (13, .1), (42, 3.14)])
 def test_one_nominal_error_contributes_one_seventieth(index, nominal):
-    model = WorldModel(0, hidden=(8,))
+    model = WorldModel(hidden=(8,))
     target = torch.zeros(2, 71)
     target[:, 6] = 1
     predicted = target.clone()
@@ -63,7 +63,7 @@ def test_one_nominal_error_contributes_one_seventieth(index, nominal):
 
 
 def test_rotation_matrix_loss_matches_chordal_angle_and_quaternion_sign():
-    model = WorldModel(0, hidden=(8,)).double()
+    model = WorldModel(hidden=(8,)).double()
     angle = torch.tensor([0., 1e-7, .2, torch.pi-1e-5, torch.pi], dtype=torch.float64, requires_grad=True)
     target = torch.zeros(5, 71, dtype=torch.float64)
     target[:, 6] = 1
@@ -125,7 +125,7 @@ def test_masked_sequence_matches_official_loss_gradients_and_fullgraph():
 
 
 def test_state_loss_fullgraph_inductor_matches_eager():
-    model = WorldModel(0, hidden=(8,))
+    model = WorldModel(hidden=(8,))
     predicted, _, _, _, target = samples((2,))
     predicted.requires_grad_(True)
     target.requires_grad_(True)

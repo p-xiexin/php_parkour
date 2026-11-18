@@ -101,11 +101,11 @@ def _php_physical(state):
     return torch.cat((state[..., :3], _matrix(q).flatten(-2), state[..., 7:]), -1)
 
 
-@pytest.mark.parametrize('boxes', [0, 3, 15])
+@pytest.mark.parametrize('terrain_dim', [8, 32])
 @pytest.mark.parametrize('decimation', [1, 4])
-def test_official_gencoord_network_integration_and_input_gradients(boxes, decimation):
+def test_official_gencoord_network_integration_and_input_gradients(terrain_dim, decimation):
     torch.manual_seed(623)
-    model = WorldModel(13*boxes, hidden=(32, 24), decimation=decimation)
+    model = WorldModel(terrain_dim, hidden=(32, 24), decimation=decimation)
     state = torch.randn(6, 71)*.3
     state[:, 2] += .9
     state[:, 3:7] = vector_quat(torch.randn(6, 3)*.5)
@@ -113,7 +113,8 @@ def test_official_gencoord_network_integration_and_input_gradients(boxes, decima
     target_q = torch.randn(6, 29)*.3
     context = torch.randn(6, 33)*.002
     context[:, 0] += .75
-    terrain = torch.randn(6, 13*boxes)*.3
+    terrain = torch.randn(6, 2, 15, 23)*.3
+    terrain[:, 1] = 1
     model.update_normalization(state[:3], target_q[:3])
     model.update_normalization(state[3:], target_q[3:])
     for value in (state, target_q, terrain, context):
@@ -123,10 +124,12 @@ def test_official_gencoord_network_integration_and_input_gradients(boxes, decima
     rep_norm = (rep-model.state_normalizer._mean)/(model.state_normalizer._std+.01)
     target_norm = (target_q-model.action_normalizer._mean)/(model.action_normalizer._std+.01)
     context_norm = torch.cat(((context[:, :1]-.75)/.45, -context[:, 1:30]/.01, context[:, 30:]/.05), -1)
-    inputs = torch.cat((rep_norm, target_norm, context_norm, terrain), -1)
+    latent = model.terrain_encoder(terrain)
+    inputs = torch.cat((rep_norm, target_norm, context_norm, latent), -1)
     torch.testing.assert_close(model.encode_inputs(to_reference_state(state), target_q, terrain, context),
         inputs, atol=1e-5, rtol=3e-5)
-    # Both paths share only the learned MLP weights and empirical statistics.
+    # Both paths share the CNN latent, MLP weights and empirical statistics;
+    # the official dynamics integration remains an independent numerical oracle.
     increment = model.dynamics(inputs)
     aux = torch.cat((state[:, :3], state[:, 6:7], state[:, 3:6]), -1)
     config = SimpleNamespace(num_joints=29, substep_coeff=(decimation+1)/(2*decimation))
@@ -143,7 +146,7 @@ def test_official_gencoord_network_integration_and_input_gradients(boxes, decima
 
 
 def test_body_state_has_finite_gradient_at_vertical_pitch_and_zero_increment():
-    model = WorldModel(0, hidden=(8,))
+    model = WorldModel(hidden=(8,))
     state = torch.zeros(3, 71)
     state[:, 3:7] = vector_quat(torch.tensor([[0., torch.pi/2, 0.],
         [0., -torch.pi/2, 0.], [0., 0., 0.]]))

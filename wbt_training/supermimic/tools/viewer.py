@@ -15,7 +15,8 @@ from holosoma.utils.inference_helpers import get_urdf_text_from_robot_config
 
 from .mujoco import MujocoTeacher
 from ..environment import action_targets
-from ..geometry import BoxTerrain
+from ..geometry import HeightMap
+from ..data import prepare_heightmap
 from ..checkpoint import load_world_model
 
 GHOST_STEPS = tuple(range(4, 33, 4))
@@ -89,9 +90,14 @@ class WorldPrediction:
             saved = torch.load(stream, map_location='cpu', weights_only=False)
         self.model = load_world_model(saved).eval().requires_grad_(False)
         self.iteration = int(saved['counters']['iteration'])
-        self.geometry = BoxTerrain(*real.world_geometry)
-        if self.geometry.feature_dim != saved['model_config']['terrain_dim']:
-            raise ValueError('World-model geometry does not match its saved input width')
+        config = saved['training_config']['data']
+        heights, valid, origins = prepare_heightmap(
+            real.terrain_mesh,
+            real.command.motion._body_pos_w[:, real.command._root_body_index_in_motion], real.frame_layout,
+            resolution=config['heightmap_resolution'], margin=config['heightmap_margin'],
+        )
+        self.geometry = HeightMap(heights, valid, origins, real.frame_layout,
+            resolution=config['heightmap_resolution'], shape=self.model.heightmap_shape)
         if abs(self.model.dt - real.control_dt) > 1e-8:
             raise ValueError('World-model and MuJoCo control clocks differ')
         self.preview = prediction_copy(real)

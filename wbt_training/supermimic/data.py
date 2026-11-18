@@ -250,6 +250,47 @@ def reference_motion(data, body_names, joint_names, device="cpu"):
         return MotionLoader(str(path), body_names, joint_names, str(device))
 
 
+def prepare_heightmap(mesh, reference_positions, frame_layout, resolution=.05, margin=2.):
+    """按动作场景一次性栅格化物理 mesh，存最高表面；不改变仿真碰撞。"""
+    positions = torch.as_tensor(reference_positions).detach().cpu().numpy()
+    layout = torch.as_tensor(frame_layout).detach().cpu().numpy()
+    count = int(layout.max())+1
+    lower, upper = np.full((count, 2), np.inf), np.full((count, 2), -np.inf)
+    np.minimum.at(lower, layout, positions[:, :2])
+    np.maximum.at(upper, layout, positions[:, :2])
+    lower = np.floor((lower-margin)/resolution)*resolution
+    upper = np.ceil((upper+margin)/resolution)*resolution
+    sizes = np.rint((upper-lower)/resolution).astype(np.int64)+1
+    cols, rows = sizes.max(0)
+    heights = np.full((count, rows, cols), -np.inf, dtype=np.float32)
+    triangles = np.asarray(mesh.vertices)[np.asarray(mesh.faces)]
+    a, b, c = triangles.transpose(1, 0, 2)
+    det = (b[:, 0]-a[:, 0])*(c[:, 1]-a[:, 1])-(b[:, 1]-a[:, 1])*(c[:, 0]-a[:, 0])
+    triangles = triangles[np.abs(det)>1e-10]
+    tri_lo, tri_hi = triangles[:, :, :2].min(1), triangles[:, :, :2].max(1)
+    for case in range(count):
+        overlapping = (tri_hi>=lower[case]).all(1)&(tri_lo<=upper[case]).all(1)
+        for triangle in triangles[overlapping]:
+            a, b, c = triangle
+            first = np.maximum(np.ceil((triangle[:, :2].min(0)-lower[case])/resolution-1e-7).astype(int), 0)
+            last = np.minimum(np.floor((triangle[:, :2].max(0)-lower[case])/resolution+1e-7).astype(int), sizes[case]-1)
+            if (first>last).any():
+                continue
+            x = lower[case, 0]+np.arange(first[0], last[0]+1)*resolution
+            y = lower[case, 1]+np.arange(first[1], last[1]+1)*resolution
+            dx, dy = x[None]-a[0], y[:, None]-a[1]
+            ab, ac = b-a, c-a
+            det = ab[0]*ac[1]-ab[1]*ac[0]
+            u, v = (dx*ac[1]-dy*ac[0])/det, (ab[0]*dy-ab[1]*dx)/det
+            inside = (u>=-1e-7)&(v>=-1e-7)&(u+v<=1+1e-7)
+            h = np.where(inside, a[2]+u*ab[2]+v*ac[2], -np.inf)
+            patch = heights[case, first[1]:last[1]+1, first[0]:last[0]+1]
+            np.maximum(patch, h, out=patch)
+    valid = np.isfinite(heights)
+    heights[~valid] = 0.
+    return torch.from_numpy(heights), torch.from_numpy(valid), torch.as_tensor(lower, dtype=torch.float32)
+
+
 def scanner_ray_starts():
     # PHP IsaacSim uses GridPatternCfg(resolution=0.1, size=[1.6, 1.6])
     # and a (0, 0, 20) sensor offset; preserve IsaacLab's xy ordering.

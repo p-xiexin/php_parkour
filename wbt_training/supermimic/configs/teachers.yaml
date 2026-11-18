@@ -8,9 +8,13 @@ env:
 data:
   num_variants: 10
   max_boxes: 15
+  heightmap_resolution: 0.05
+  heightmap_margin: 2.0
 model:
   world:
     _target_: wbt_training.supermimic.world_model.WorldModel
+    terrain_dim: 32
+    heightmap_shape: [15, 23]
     hidden:
     - 2048
     - 2048

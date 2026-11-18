@@ -12,14 +12,15 @@ import torch
 from .world_model import WorldModel
 
 
-TRAINING_FORMAT = "php-supermimic-training-v7"
-WORLD_FORMAT = "php-supermimic-world-v7"
+TRAINING_FORMAT = "php-supermimic-training-v8"
+WORLD_FORMAT = "php-supermimic-world-v8"
 
 
 def world_model_config(model):
     """Serialize the model's physical and network construction parameters."""
     return {
         "terrain_dim": model.terrain_dim,
+        "heightmap_shape": list(model.heightmap_shape),
         "hidden": list(model.hidden), "dt": model.dt,
         "decimation": model.decimation,
     }
@@ -73,7 +74,7 @@ def export_world_model(path, model, counters):
 def initialize_world_model(path, model):
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if payload["format"] != WORLD_FORMAT:
-        raise ValueError("World-model transfer requires current loss scales and normalization")
+        raise ValueError("World-model transfer requires the heightmap/CNN architecture")
     load_world_model(payload, model)
     return payload["counters"]["iteration"], payload["counters"]["teacher"]
 

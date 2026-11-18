@@ -14,9 +14,11 @@ _CONTEXT_SCALE = (.45,) + (.01,) * 29 + (.05,) * 3
 class WorldModel(nn.Module):
     """PD targets -> 35 body-frame velocity increments -> next PHP state."""
 
-    def __init__(self, terrain_dim: int, hidden=(2048, 2048, 2048), *, dt=.02, decimation=4):
+    def __init__(self, terrain_dim=32, hidden=(2048, 2048, 2048), *,
+                 heightmap_shape=(15, 23), dt=.02, decimation=4):
         super().__init__()
         self.terrain_dim = terrain_dim
+        self.heightmap_shape = tuple(heightmap_shape)
         self.hidden = tuple(hidden)
         self.dt = float(dt)
         self.decimation = int(decimation)
@@ -28,6 +30,14 @@ class WorldModel(nn.Module):
         self.register_buffer("err_scale", repeat((.01, .02, .1, 3.14), (3, 9, 29, 29)))
         self.state_normalizer = EmpiricalNormalization(68)
         self.action_normalizer = EmpiricalNormalization(29)
+        # Relative terrain height + validity, preserving the local spatial layout.
+        rows, columns = self.heightmap_shape
+        self.terrain_encoder = nn.Sequential(
+            nn.Conv2d(2, 8, 3, stride=2, padding=1), nn.ELU(),
+            nn.Conv2d(8, 16, 3, stride=2, padding=1), nn.ELU(),
+            nn.Flatten(), nn.Linear(16*((rows+3)//4)*((columns+3)//4), 64), nn.ELU(),
+            nn.Linear(64, terrain_dim), nn.ELU(),
+        )
         # G1: height, body gravity/velocities, joints; actual PD targets; context.
         layers = []
         d_in = 68 + 29 + 33 + terrain_dim
@@ -56,8 +66,10 @@ class WorldModel(nn.Module):
         """Normalize state68 and physical PD targets with frozen statistics."""
         s_norm = self.state_normalizer(self.canonical(reference_state)).reshape(*reference_state.shape[:-1], 68)
         u_norm = self.action_normalizer(applied_targets).reshape(applied_targets.shape)
+        z_terrain = self.terrain_encoder(terrain.reshape(-1, 2, *self.heightmap_shape))
+        z_terrain = z_terrain.reshape(*reference_state.shape[:-1], self.terrain_dim)
         return torch.cat((s_norm, u_norm,
-                          normalize_context(context), terrain), -1)
+                          normalize_context(context), z_terrain), -1)
 
     def forward(self, state, applied_targets, terrain, context):
         """Predict the next PHP state from the current state and actual control."""

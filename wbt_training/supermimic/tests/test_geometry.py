@@ -1,4 +1,4 @@
-"""Box terrain, height queries and forward kinematics."""
+"""Height maps, physical terrain and forward kinematics."""
 
 import json
 import subprocess
@@ -17,10 +17,11 @@ from wbt_training.supermimic.data import (
     make_box_mesh,
     prepare_box_cases,
     prepare_kinematics,
+    prepare_heightmap,
     reference_scene,
 )
 from wbt_training.supermimic.geometry import (
-    BoxTerrain,
+    HeightMap,
     Kinematics,
     TerrainScanner,
     quat_mul,
@@ -87,69 +88,102 @@ def state(position=(0.,0.,.8), yaw=0., *, dtype=torch.float32):
     return value
 
 
-def test_heading_local_center_rotation_and_padding_have_exact_13_value_order():
-    s=state((1.,2.,.5),np.pi/2)[None]
-    boxes=torch.stack((box((2.,4.,1.5),(1.,2.,3.),np.pi/2),box(dimensions=(0.,0.,0.))))[None]
-    actual=BoxTerrain(boxes,torch.arange(len(boxes)))(s,torch.zeros_like(s[...,:3]),torch.arange(len(boxes)))
-    expected=torch.tensor([[2.,-1.,1.,1.,0.,0.,1.,0.,0.,1.,2.,3.,1.,*([0.]*13)]])
-    torch.testing.assert_close(actual,expected,atol=1e-6,rtol=0)
+def plane_map(dtype=torch.float32):
+    axis = torch.arange(-2., 2.001, .05, dtype=dtype)
+    y, x = torch.meshgrid(axis, axis, indexing="ij")
+    heights = (.2*x+.3*y)[None]
+    return HeightMap(heights, torch.ones_like(heights, dtype=torch.bool),
+                     torch.tensor([[-2., -2.]], dtype=dtype), torch.zeros(4, dtype=torch.long))
 
 
-def test_features_support_time_batch_leading_axes_and_shared_per_env_boxes():
-    s=state().expand(4,2,-1).clone()
-    boxes=box().expand(2,3,-1).clone()
-    actual=BoxTerrain(boxes,torch.arange(2))(s,torch.zeros(2,3),torch.arange(2))
-    assert actual.shape==(4,2,39)
-    torch.testing.assert_close(actual[0],actual[-1])
+def test_heightmap_uses_body_height_yaw_and_xy_image_order():
+    geometry = plane_map()
+    s = state((.1, -.2, .8), np.pi/2)[None]
+    actual = geometry(s, torch.zeros(1, 3), torch.tensor([0]))
+    assert actual.shape == (1, 2, 15, 23)
+    y, x = torch.meshgrid(torch.arange(-7, 8)*.05, torch.arange(-11, 12)*.05, indexing="ij")
+    expected = .2*(.1-y)+.3*(-.2+x)-.8
+    torch.testing.assert_close(actual[0, 0], expected, atol=2e-6, rtol=0)
+    torch.testing.assert_close(actual[0, 1], torch.ones(15, 23))
 
 
-def test_features_are_equivariant_to_world_translation_and_yaw():
-    s=state((.3,-.4,.8),.6,dtype=torch.float64)[None]
-    boxes=box((1.,.2,.5),yaw=-.7,dtype=torch.float64)[None,None]
-    expected=BoxTerrain(boxes,torch.tensor([0]))(s,torch.zeros_like(s[:,:3]),torch.tensor([0]))
-    rotation=vector_quat(torch.tensor([0.,0.,1.1],dtype=torch.float64))
-    shift=torch.tensor([13.,-8.,.2],dtype=torch.float64)
-    moved=s.clone();moved[:,:3]=quat_rotate(rotation[None],s[:,:3])+shift
-    moved[:,3:7]=quat_mul(rotation[None],s[:,3:7])
-    moved_boxes=boxes.clone();moved_boxes[...,:3]=quat_rotate(rotation.expand(1,1,4),boxes[...,:3])+shift
-    moved_boxes[...,3:7]=quat_mul(rotation.expand(1,1,4),boxes[...,3:7])
-    torch.testing.assert_close(BoxTerrain(moved_boxes,torch.tensor([0]))(moved,torch.zeros_like(moved[:,:3]),torch.tensor([0])),expected,atol=1e-12,rtol=1e-12)
+def test_heightmap_supports_time_batch_axes_and_environment_translation():
+    geometry = plane_map()
+    s = state().expand(4, 2, -1).clone()
+    expected = geometry(s, torch.zeros(2, 3), torch.tensor([0, 1]))
+    assert expected.shape == (4, 2, 2, 15, 23)
+    origin = torch.tensor([[10., -12., 3.], [-7., 8., -2.]])
+    s[..., :3] += origin
+    torch.testing.assert_close(geometry(s, origin, torch.tensor([0, 1])), expected, atol=2e-6, rtol=0)
 
 
-def test_centimeter_wall_distance_is_retained_with_finite_position_heading_gradients():
-    poses=torch.tensor([[-.05,0.,.8,.2],[-.04,0.,.8,.2]],dtype=torch.float64,requires_grad=True)
-    boxes=box(dtype=torch.float64).expand(2,1,-1)
-    def features(x):
-        root_q=vector_quat(torch.stack((x[:,3]*0,x[:,3]*0,x[:,3]),-1))
-        s=torch.cat((x[:,:3],root_q,torch.zeros(len(x),64,dtype=x.dtype)),-1)
-        return BoxTerrain(boxes,torch.arange(len(boxes)))(s,torch.zeros_like(s[:,:3]),torch.arange(len(boxes)))
-    assert torch.autograd.gradcheck(features,(poses,))
-    actual=features(poses)
-    assert not torch.equal(actual[0,:3],actual[1,:3])
-    gradient=torch.autograd.grad(actual[:,0].sum(),poses)[0]
-    assert torch.isfinite(gradient).all() and (gradient[:,0].abs()>0).all() and (gradient[:,3].abs()>0).all()
+def test_heightmap_position_and_heading_gradients_and_compilation():
+    geometry = plane_map(torch.float64)
+    pose = torch.tensor([[.137, .213, .8, .2]], dtype=torch.float64, requires_grad=True)
+    def sample(x):
+        quat = vector_quat(torch.stack((x[:, 3]*0, x[:, 3]*0, x[:, 3]), -1))
+        s = torch.cat((x[:, :3], quat, torch.zeros(len(x), 64, dtype=x.dtype)), -1)
+        return geometry(s, torch.zeros_like(x[:, :3]), torch.zeros(len(x), dtype=torch.long))
+    assert torch.autograd.gradcheck(sample, (pose,))
+    expected = sample(pose)
+    g = torch.autograd.grad(expected[0, 0, 0, 0], pose)[0]
+    assert torch.isfinite(g).all() and g.abs().min() > 0
+    compiled = torch.compile(sample, fullgraph=True, backend="aot_eager")
+    actual = compiled(pose)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual[0, 0, 0, 0], pose)[0], g)
 
 
-def test_explicit_frame_case_selection_and_origin_translation_never_choose_nearest_case():
-    table=torch.stack((box((0.,0.,.5)),box((100.,0.,.5)),box((200.,0.,.5))))[:,None]
-    padding=torch.zeros(3,1,10);padding[...,2]=-50.;padding[...,6]=1.
-    table=torch.cat((table,padding),1)
-    geometry=BoxTerrain(table,torch.tensor([2,0,1,1]))
-    frames=torch.tensor([0,3]);origins=torch.tensor([[1000.,0.,80.],[-100.,0.,80.]])
-    actual=geometry(state().expand(2,-1),origins,frames).reshape(2,2,13)
-    torch.testing.assert_close(actual[:,0,0],torch.tensor([1200.,0.]))
-    torch.testing.assert_close(actual[:,0,2],torch.tensor([79.7,79.7]))
-    assert actual[:,1].eq(0).all()
-    with pytest.raises((IndexError,RuntimeError)):
-        geometry(state()[None],torch.zeros(1,3),torch.tensor([-1]))
+def test_heightmap_selects_reference_case_and_invalid_queries_stay_finite():
+    heights = torch.stack((torch.ones(41, 41), torch.full((41, 41), 2.)))
+    valid = torch.ones_like(heights, dtype=torch.bool)
+    geometry = HeightMap(heights, valid, torch.tensor([[-1., -1.], [99., -1.]]), torch.tensor([1, 0]))
+    s = state().expand(3, -1).clone()
+    s[:, 0] = torch.tensor([100., 0., -100.])
+    s.requires_grad_()
+    actual = geometry(s, torch.zeros(3, 3), torch.tensor([0, 1, 1]))
+    torch.testing.assert_close(actual[:2, 0].mean((1, 2)), torch.tensor([1.2, .2]))
+    assert actual[2].eq(0).all()
+    actual.sum().backward()
+    assert torch.isfinite(s.grad).all()
+    valid[0].zero_()
+    assert geometry(s[1:2], torch.zeros(1, 3), torch.tensor([1])).eq(0).all()
+
+
+def test_heightmap_rejects_partially_valid_bilinear_footprints():
+    heights = torch.ones(1, 2, 2)
+    valid = torch.tensor([[[True, True], [True, False]]])
+    geometry = HeightMap(heights, valid, torch.zeros(1, 2), torch.tensor([0]), shape=(1, 1))
+    s = state((.025, .025, .8))[None]
+    assert geometry(s, torch.zeros(1, 3), torch.tensor([0])).eq(0).all()
+    s[:, :2] = 0.
+    actual = geometry(s, torch.zeros(1, 3), torch.tensor([0]))
+    torch.testing.assert_close(actual.flatten(), torch.tensor([.2, 1.]))
+
+
+def test_heightmap_preparation_uses_mesh_top_surface_without_changing_collision():
+    mesh = make_box_mesh(box((0., 0., .5), dimensions=(1., 1., 1.))[None],
+                         ground_bounds=[[-2., -2.], [2., 2.]])
+    before = mesh.vertices.copy(), mesh.faces.copy()
+    positions = torch.tensor([[0., 0., .8], [1., 0., .8]])
+    layout = torch.zeros(2, dtype=torch.long)
+    heights, valid, origins = prepare_heightmap(mesh, positions, layout, margin=.5)
+    geometry = HeightMap(heights, valid, origins, layout, shape=(1, 1))
+    s = state().expand(2, -1).clone()
+    s[:, :3] = positions
+    actual = geometry(s, torch.zeros(2, 3), torch.arange(2))
+    torch.testing.assert_close(actual[:, 0, 0, 0], torch.tensor([.2, -.8]))
+    torch.testing.assert_close(actual[:, 1, 0, 0], torch.ones(2))
+    np.testing.assert_array_equal(mesh.vertices, before[0])
+    np.testing.assert_array_equal(mesh.faces, before[1])
 
 
 def test_prepared_wxyz_cases_and_empty_flat_padding():
     original=box(yaw=.4)[[0,1,2,6,3,4,5,7,8,9]][None]
-    geometry=BoxTerrain(*prepare_box_cases([original,torch.empty(0,10)],torch.tensor([0,1]),max_boxes=15,quaternion='wxyz'))
-    torch.testing.assert_close(geometry.boxes[0,0],box(yaw=.4))
-    assert geometry.feature_dim==195 and not geometry.valid[1].any()
-    torch.testing.assert_close(geometry(state()[None],torch.zeros(1,3),torch.tensor([1])),torch.zeros(1,195))
+    boxes, layout = prepare_box_cases([original,torch.empty(0,10)],torch.tensor([0,1]),max_boxes=15,quaternion='wxyz')
+    torch.testing.assert_close(boxes[0,0],box(yaw=.4))
+    assert boxes.shape == (2, 15, 10) and not (boxes[1, :, 7:]>0).any()
+    torch.testing.assert_close(layout, torch.tensor([0, 1]))
 
 
 def test_box_preparation_rejects_capacity_overflow():
@@ -203,8 +237,7 @@ def test_dataset_scene_preserves_translation_layout_and_creates_no_files(tmp_pat
     a,_=write_pair(registry,'a',3,1);b,_=write_pair(registry,'b',4,2)
     before=set(tmp_path.rglob('*'))
     prepared,mesh,boxes,frame_layout,clip_ids,variant_ids=build_reference_scene(registry,variants=2,max_boxes=3)
-    geometry=BoxTerrain(boxes,frame_layout)
-    assert geometry.frame_layout.tolist()==[0]*3+[1]*4+[2]*3+[3]*4
+    assert frame_layout.tolist()==[0]*3+[1]*4+[2]*3+[3]*4
     assert np.flatnonzero(prepared['motion_ends']).tolist()==[2,6,9,13]
     for i,source in enumerate([a,b,a,b]):
         ids=(frame_layout==i).nonzero().flatten()
@@ -213,7 +246,7 @@ def test_dataset_scene_preserves_translation_layout_and_creates_no_files(tmp_pat
         np.testing.assert_allclose(prepared['body_pos_w'][start:end],source['body_pos_w']+shift,atol=1e-6)
         np.testing.assert_allclose(prepared['joint_pos'][start:end,:3],source['joint_pos'][:,:3]+shift,atol=1e-6)
     assert len(mesh.split(only_watertight=False))==7
-    assert geometry.max_boxes==3 and int(geometry.valid.sum())==6
+    assert boxes.shape[1]==3 and int((boxes[..., 7:]>0).all(-1).sum())==6
     again,mesh_again,boxes_again,frames_again,clips_again,variants_again=build_reference_scene(registry,2,3)
     for key in prepared:np.testing.assert_array_equal(prepared[key],again[key])
     np.testing.assert_array_equal(mesh.vertices,mesh_again.vertices)
@@ -223,8 +256,7 @@ def test_dataset_scene_preserves_translation_layout_and_creates_no_files(tmp_pat
 def test_dataset_flat_scene_has_ground_without_fabricating_obstacles(tmp_path):
     registry=tmp_path/'registry';write_pair(registry,'standing',terrain_boxes=0)
     _,mesh,boxes,frame_layout,_,_=build_reference_scene(registry,variants=2,max_boxes=15)
-    geometry=BoxTerrain(boxes,frame_layout)
-    assert not geometry.valid.any()
+    assert not (boxes[..., 7:]>0).all(-1).any()
     assert len(mesh.vertices)==8 and float(mesh.bounds[1,2])==0.
 
 

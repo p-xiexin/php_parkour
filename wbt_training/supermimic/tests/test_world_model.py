@@ -4,24 +4,25 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from wbt_training.supermimic.geometry import BoxTerrain, quat_mul, quat_rotate, rotation_vector, vector_quat
+from wbt_training.supermimic.geometry import quat_mul, quat_rotate, rotation_vector, vector_quat
 from wbt_training.supermimic.imagination import TensorTask
 from wbt_training.supermimic.wm_loss import WorldModelLoss
 from wbt_training.supermimic.world_model import WorldModel, from_reference_state, normalize_context, to_reference_state
 
 
-def network(terrain_dim=39):
+def network(terrain_dim=32):
     torch.manual_seed(217)
     return WorldModel(terrain_dim, hidden=(32, 24))
 
 
-def samples(leading=(4,), terrain_dim=39):
+def samples(leading=(4,)):
     torch.manual_seed(29)
     state = torch.randn(*leading, 71)*.1
     state[..., 2] += .8
     state[..., 3:7] = vector_quat(torch.randn(*leading, 3)*.2)
     target_q = torch.randn(*leading, 29)*.2
-    terrain = torch.randn(*leading, terrain_dim)*.3
+    terrain = torch.randn(*leading, 2, 15, 23)*.3
+    terrain[..., 1, :, :] = 1
     context = torch.randn(*leading, 33)*.003
     context[..., 0] += .75
     next_state = from_reference_state(network().integrate(
@@ -40,7 +41,9 @@ def test_context33_retains_php_encoder_bias_sign():
 def test_gencoord_network_and_php_boundary(leading):
     model = network()
     state, target_q, terrain, context, _ = samples(leading)
-    assert model.dynamics[0].in_features == 68+29+33+39
+    assert model.dynamics[0].in_features == 68+29+33+32
+    assert model.heightmap_shape == (15, 23)
+    assert model.terrain_encoder[5].in_features == 16*4*6
     assert model.dynamics[-1].out_features == 35
     assert sum(isinstance(m, torch.nn.LayerNorm) for m in model.modules()) == 2
     assert sum(isinstance(m, torch.nn.GELU) for m in model.modules()) == 2
@@ -79,10 +82,10 @@ def test_statistics_update_only_explicit_real_data_and_survive_checkpoint(traini
 
 
 def test_zero_increment_integrates_constant_world_velocity_without_pose_residual():
-    model = WorldModel(0, hidden=(16, 8), dt=.03)
+    model = WorldModel(hidden=(16, 8), dt=.03)
     torch.nn.init.zeros_(model.dynamics[-1].weight)
     torch.nn.init.zeros_(model.dynamics[-1].bias)
-    state, target_q, terrain, context, _ = samples(terrain_dim=0)
+    state, target_q, terrain, context, _ = samples()
     predicted = model(state, target_q, terrain, context)
     torch.testing.assert_close(predicted[:, :3], state[:, :3]+.03*state[:, 7:10])
     torch.testing.assert_close(predicted[:, 13:42], state[:, 13:42]+.03*state[:, 42:])
@@ -91,7 +94,7 @@ def test_zero_increment_integrates_constant_world_velocity_without_pose_residual
 
 @pytest.mark.parametrize('decimation', [1, 4, 8])
 def test_substep_pose_coefficient_and_velocity_increment_units(decimation):
-    model = WorldModel(0, hidden=(8,), dt=.02, decimation=decimation)
+    model = WorldModel(hidden=(8,), dt=.02, decimation=decimation)
     state = torch.zeros(2, 71)
     state[:, 6] = 1
     increment = torch.linspace(-.2, .3, 35).expand(2, -1)
@@ -135,6 +138,23 @@ def test_fullgraph_prediction_and_gradients_match_with_frozen_statistics():
     assert model.state_normalizer.count == model.action_normalizer.count == 2
 
 
+def test_heightmap_cnn_inductor_forward_and_backward_match_eager():
+    model = network()
+    terrain = samples((2,))[2].requires_grad_()
+    def loss(h):
+        return model.terrain_encoder(h).square().mean()
+    differentiated = (terrain, *model.terrain_encoder.parameters())
+    expected = loss(terrain)
+    expected_grad = torch.autograd.grad(expected, differentiated)
+    compiled = torch.compile(loss, fullgraph=True)
+    actual = compiled(terrain)
+    actual_grad = torch.autograd.grad(actual, differentiated)
+    torch.testing.assert_close(actual, expected, atol=1e-7, rtol=1e-5)
+    for a, b in zip(actual_grad, expected_grad):
+        assert torch.isfinite(a).all() and a.abs().sum() > 0
+        torch.testing.assert_close(a, b, atol=2e-7, rtol=1e-4)
+
+
 def test_masked_rollout_only_requires_physical_fields_and_keeps_terminal_targets():
     model = network()
     states, targets, _, context, next_states = samples((2, 3))
@@ -145,7 +165,8 @@ def test_masked_rollout_only_requires_physical_fields_and_keeps_terminal_targets
     frames = torch.tensor([[3, 4, 5], [10, 11, 12]])
     mask = torch.tensor([[1., 1., 0.], [1., 0., 0.]])
     def terrain(s, origin, frame):
-        return s[:, :1].expand(-1, 39)*.01 + origin[:, :1]+frame[:, None]*.001
+        h = s[:, 0]*.01 + origin[:, 0] + frame*.001
+        return h[:, None, None, None].expand(-1, 2, 15, 23)
     criterion = WorldModelLoss(model, SimpleNamespace(world_geometry=terrain))
     raw = dict(state=states, next_state=next_states, target_q=targets, context=context,
         env_origin=origins, frame=frames, mask=mask, state_valid=mask.bool())
@@ -230,34 +251,35 @@ def test_rotation_identity_has_finite_derivative():
     torch.testing.assert_close(v.grad, torch.ones_like(v))
 
 
-def test_box_features_and_termination_preserve_world_model_state_action_gradients():
-    boxes=torch.tensor([[[.4,0.,.3,0.,0.,0.,1.,.5,.6,.6]],
-                        [[.8,.1,.5,0.,0.,0.,1.,.8,.7,1.]]])
-    geometry=BoxTerrain(boxes,torch.tensor([0,1,1,0]))
-    model=WorldModel(13,hidden=(16,))
-    state=torch.zeros(2,71)
-    state[:,2]=.8;state[:,6]=1.
-    state[1,0]=10.
+def test_heightmap_and_termination_preserve_world_model_state_action_gradients():
+    model = WorldModel(hidden=(16,))
+    state = torch.zeros(2, 71)
+    state[:, 2] = .8
+    state[:, 6] = 1.
     state.requires_grad_()
-    origins=torch.tensor([[0.,0.,0.],[10.,0.,0.]])
-    frames=torch.tensor([1,0])
-    terrain=geometry(state, origins, frames)
-    assert terrain.shape==(2,13)
-    # Reordered frames select different layouts despite common actor
-    # interfaces and independent environment translations.
-    assert not torch.equal(terrain[0],terrain[1])
-    context=torch.zeros(2,33);context[:,0]=.75
-    action=torch.zeros(2,29,requires_grad=True)
-    with torch.no_grad():
-        model.dynamics[-1].weight.normal_(std=.01)
-    prediction=model(state,action,terrain,context)
-    assert prediction.shape==(2,71)
-    errors=torch.stack((prediction[:,2].abs(),prediction[:,0].abs(),prediction[:,13].abs()),-1)
+    # A sloping local surface supplies pose-dependent heights to the real CNN.
+    x = torch.linspace(-.55, .55, 23)
+    h = (.3*(state[:, :1] + x)-state[:, 2:3])[:, None, :].expand(-1, 15, -1)
+    terrain = torch.stack((h, torch.ones_like(h)), 1)
+    context = torch.zeros(2, 33)
+    context[:, 0] = .75
+    action = torch.zeros(2, 29, requires_grad=True)
+    prediction = model(state, action, terrain, context)
+    errors = torch.stack((prediction[:, 2].abs(), prediction[:, 0].abs(), prediction[:, 13].abs()), -1)
     task = SimpleNamespace(termination_thresholds=(.5, .8, .5))
-    probabilities=TensorTask.termination_probability(task, errors)
-    assert probabilities.shape==(2,)
-    loss=prediction[:,2].sum()+probabilities.sum()
-    ds,da=torch.autograd.grad(loss,(state,action))
-    assert torch.isfinite(ds).all() and torch.isfinite(da).all()
-    assert da.abs().sum()>0
+    probabilities = TensorTask.termination_probability(task, errors)
+    loss = prediction[:, 2].sum() + probabilities.sum()
+    ds, da, dh, *d_encoder = torch.autograd.grad(
+        loss, (state, action, terrain, *model.terrain_encoder.parameters()))
+    for gradient in (ds, da, dh, *d_encoder):
+        assert torch.isfinite(gradient).all()
+        assert gradient.abs().sum() > 0
 
+
+def test_frozen_cnn_keeps_heightmap_input_gradient():
+    model = network().requires_grad_(False)
+    state, target_q, terrain, context, _ = samples()
+    terrain.requires_grad_()
+    model(state, target_q, terrain, context)[:, :3].sum().backward()
+    assert torch.isfinite(terrain.grad).all() and terrain.grad.abs().sum() > 0
+    assert all(p.grad is None for p in model.terrain_encoder.parameters())

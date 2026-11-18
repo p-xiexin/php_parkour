@@ -15,6 +15,35 @@ reset_sampler.py follows runners/reset_sampling.py, and optimizer grouping follo
 learners/learner_utils.py. tests/test_reference_world_model.py retains the original
 apply_prediction function for numerical and gradient comparison.
 
+Heightmap and CNN design
+------------------------
+Repository: https://github.com/mode1223345/SuperMimic-perceptive
+Commit: 3d38bacbaf5bee7e782bdada6a6da678264d0bfa
+Sources: supermimic/Heightmap.py and supermimic/networks.py.
+The local yaw-aligned, two-channel heightmap and 32-value CNN follow this design.
+This implementation queries pre-rasterized PHP meshes and trains only the world-model encoder.
+
+MIT License
+Copyright (c) 2026 ETH Zurich, Chong Zhang
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
 Historical world-model source
 -----------------------------
 Repository: https://github.com/yhx1203/supermimic_parkour
