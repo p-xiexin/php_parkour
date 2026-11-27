@@ -12,7 +12,7 @@ import torch
 from holosoma.agents.modules.logging_utils import LoggingHelper
 from omegaconf import OmegaConf
 
-from wbt_training.supermimic import logger
+from wbt_training.supermimic.utils import logger
 
 
 class FakeSummary(dict):
@@ -79,7 +79,7 @@ def runtime():
         'world_mlp_dtype': 'bfloat16', 'float32_matmul_precision': 'high', 'num_envs': 4096}
 
 
-def test_exact_six_groups_have_36_curves_and_only_two_axes(tmp_path):
+def test_exact_six_groups_have_43_curves_and_only_two_axes(tmp_path):
     expected = {
         'Train/mean_reward': 'Train/mean_reward',
         'Train/mean_episode_length': 'Train/mean_episode_length_seconds',
@@ -92,12 +92,18 @@ def test_exact_six_groups_have_36_curves_and_only_two_axes(tmp_path):
             ('ref_pos', 'm'), ('ref_rot', 'rad'), ('ref_lin_vel', 'm_per_s'), ('ref_ang_vel', 'rad_per_s'),
             ('body_pos', 'm'), ('body_rot', 'rad'), ('body_lin_vel', 'm_per_s'), ('body_ang_vel', 'rad_per_s'),
             ('joint_pos', 'rad'), ('joint_vel', 'rad_per_s'))},
-        'Loss/actor_loss': 'Loss/actor_loss', 'Loss/critic_loss': 'Loss/critic_loss',
+        **{f'Loss/{branch}_{name}': f'Loss/{branch}_{name}'
+           for branch in ('reference', 'command') for name in ('actor_loss', 'critic_loss')},
+        'Loss/command_latent_alignment_loss': 'Loss/command_latent_alignment_loss',
+        'Loss/reference_valid_fraction': 'Loss/reference_valid_fraction',
         **{f'WorldModel/{name}': f'WorldModel/{name}' for name in (
-            'loss', 'analytic_termination_probability', 'imagined_trajectory_reward_mean',
+            'loss', 'depth_latent_loss',
             'root_position_rmse_m', 'root_orientation_rmse_rad', 'joint_position_rmse_rad',
             'root_linear_velocity_rmse_m_per_s', 'root_angular_velocity_rmse_rad_per_s',
             'joint_velocity_rmse_rad_per_s')},
+        **{f'WorldModel/{branch}_{name}': f'WorldModel/{branch}_{name}'
+           for branch in ('reference', 'command')
+           for name in ('imagined_trajectory_reward_mean', 'analytic_termination_probability')},
         'Perf/total_fps': 'Runtime/total_fps',
         'Perf/collection_time': 'Runtime/collection_time_seconds',
         'Perf/learning_time': 'Runtime/learning_time_seconds',
@@ -105,9 +111,9 @@ def test_exact_six_groups_have_36_curves_and_only_two_axes(tmp_path):
     assert logger._SCALARS == expected
     assert logger._GPU_SCALARS == ('Runtime/gpu_utilization_percent', 'Runtime/gpu_memory_used_gib')
     names = [*expected.values(), *logger._GPU_SCALARS]
-    assert len(set(names)) == 36
+    assert len(set(names)) == 43
     assert Counter(key.split('/')[0] for key in names) == {
-        'Train': 2, 'Reward': 8, 'Tracking': 10, 'Loss': 2, 'WorldModel': 9, 'Runtime': 5}
+        'Train': 2, 'Reward': 8, 'Tracking': 10, 'Loss': 6, 'WorldModel': 12, 'Runtime': 5}
     run = FakeRun()
     with logger.MetricLogger(tmp_path/'metrics.jsonl', teacher='low-step', control_dt=.02, run=run):
         definitions = [('define_metric', ('*',), {'hidden': True, 'summary': 'none', 'overwrite': True})]
@@ -183,6 +189,51 @@ def test_native_php_statistics_match_baseline_last100_weighted_rewards_and_track
     assert len(calls) == 6 and [call[2] for call in calls] == [{'step': i, 'commit': True} for i in range(6)]
     assert run.summary == {'teacher': 'low-step', 'training_iteration': 6, 'training_phase': 'joint'}
     assert not any(call[0] == 'finish' for call in run.calls)
+
+
+def test_dual_php_helper_logs_separate_objectives_without_combined_curves(tmp_path, monkeypatch):
+    monkeypatch.setattr(logger.wandb, 'run', None)
+    run = FakeRun()
+    losses = {'reference_actor_loss': -.4, 'reference_critic_loss': .5,
+              'command_actor_loss': -.1, 'command_critic_loss': .3,
+              'command_latent_alignment_loss': .07, 'reference_valid_fraction': .5}
+    imagined = {'reference_imagined_trajectory_reward_mean': 4.,
+                'command_imagined_trajectory_reward_mean': 1.2,
+                'reference_analytic_termination_probability': .03,
+                'command_analytic_termination_probability': .08}
+    combined = {'Loss/actor_loss', 'Loss/critic_loss',
+                'WorldModel/imagined_trajectory_reward_mean',
+                'WorldModel/analytic_termination_probability'}
+    with logger.MetricLogger(tmp_path/'metrics.jsonl', teacher='all', control_dt=.02,
+                             run=run) as writer:
+        native = helper(writer, tmp_path, num_steps=1)
+        native.update_episode_stats(torch.tensor([2., 4.]), torch.ones(2, dtype=torch.bool),
+            {'episode': {'rew_action_rate_l2': torch.tensor([-.1, -.2])},
+             'to_log': {'motion/error_ref_pos': torch.tensor([.1, .2])}})
+        native.collection_time, native.learn_time = .1, .2
+        native.post_epoch_logging(0, losses | {'actor_loss': -999., 'critic_loss': 999.},
+            {'WorldModel': imagined | {'loss': .01, 'imagined_trajectory_reward_mean': 999.,
+                                     'analytic_termination_probability': 999.}})
+        writer.log(record(0))
+        writer.log(record(1))
+    events = [args[0] for name, args, _ in run.calls if name == 'log']
+    expected = {**{f'Loss/{key}': value for key, value in losses.items()},
+                **{f'WorldModel/{key}': value for key, value in imagined.items()}}
+    assert {key: events[0][key] for key in expected} == expected
+    assert events[0]['Train/mean_reward'] == 3.
+    assert events[0]['Train/mean_episode_length_seconds'] == .02
+    assert events[0]['Reward/rew_action_rate_l2'] == pytest.approx(-.15)
+    assert events[0]['Tracking/error_ref_pos_m'] == pytest.approx(.15)
+    assert events[0]['WorldModel/loss'] == .01
+    assert not combined.intersection(events[0])
+    assert events[1] == {'iteration': 1, 'environment_steps': 96}
+    defined = {args[0] for name, args, _ in run.calls if name == 'define_metric'}
+    assert not combined.intersection(defined)
+    assert set(expected) <= defined
+    assert len(defined - {'*', 'iteration', 'environment_steps'}) == 43
+    assert {'WorldModel/depth_latent_loss', 'Loss/command_latent_alignment_loss',
+            'Loss/reference_valid_fraction'} <= defined
+    assert not {'WorldModel/depth_reconstruction_loss', 'Loss/command_action_consistency_loss'} & defined
 
 
 def test_no_completed_episode_keeps_means_absent_and_old_scalars_are_not_carried(tmp_path, monkeypatch):

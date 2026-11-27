@@ -8,14 +8,14 @@ import pytest
 import torch
 
 from wbt_training.supermimic.tools import viewer
-from wbt_training.supermimic.checkpoint import world_model_config
-from wbt_training.supermimic.world_model import WorldModel
+
+from wbt_training.supermimic.world_model.model import WorldModel
 
 
 def test_world_prediction_loads_current_checkpoint_and_reads_nominal_com_from_robot(monkeypatch, tmp_path):
     model = WorldModel(hidden=(16,))
     checkpoint = tmp_path / "last.pt"
-    torch.save({"world_model": model.state_dict(), "model_config": world_model_config(model),
+    torch.save({"world_model": model.state_dict(), "model_config": model.config,
                 "counters": {"iteration": 32000},
                 "training_config": {"data": {"heightmap_resolution": .05, "heightmap_margin": 2.}}}, checkpoint)
     robot = NS(torso_name="torso_link", dof_names=[f"joint_{i}" for i in range(29)],
@@ -91,7 +91,7 @@ def test_forecast_uses_closed_loop_wm_and_never_integrates_live_physics(monkeypa
     prediction.origin=torch.zeros(1,3)
     targets=[];frames=[]
 
-    def wm(current,target,terrain,context):
+    def wm(current,target):
         targets.append(target.clone())
         following=current.clone();following[:,0]+=1.
         following[:,13]+=target[:,0]*.01
@@ -114,6 +114,7 @@ def test_forecast_uses_closed_loop_wm_and_never_integrates_live_physics(monkeypa
         raise AssertionError("Ghost forecasting must never call mj_step")
 
     real.mj=NS(mj_kinematics=kinematics,mj_step=forbidden_step)
+    wm.encode_inputs = lambda current, target, terrain, context: (current, None, target)
     prediction.model=wm;prediction.geometry=geometry
     monkeypatch.setattr(viewer,"set_prediction_state",set_state)
     before={"qpos":live.qpos.copy(),"qvel":live.qvel.copy(),"ctrl":live.ctrl.copy(),
@@ -260,145 +261,3 @@ def test_reference_and_world_ghost_meshes_have_independent_paths_and_colors(monk
     assert created[1][0].startswith("/reference_motion/")
     assert tuple(created[0][1]["batched_colors"])==(255,145,45)
     assert tuple(created[1][1]["batched_colors"])==(55,140,255)
-
-
-def test_policy_switch_preserves_both_snapshots_and_updates_shared_preview_actor():
-    actor=torch.nn.Linear(3,2)
-    with torch.no_grad():actor.weight.fill_(.4);actor.bias.fill_(.1)
-    sm={name:value.clone() for name,value in actor.state_dict().items()}
-    ppo={name:torch.full_like(value,-.3) for name,value in sm.items()}
-    expected_ppo={name:value.clone() for name,value in ppo.items()}
-    resets=[]
-    real=NS(actor=actor,reset=lambda:resets.append(True))
-    preview=NS(actor=actor)
-    switcher=viewer.PolicySwitcher(real,ppo)
-    assert switcher.name=="SuperMimic" and not resets
-    # Caller-owned checkpoint tensors can be reused without changing the
-    # switcher's saved policy. Loading PPO must also preserve the SM snapshot.
-    for value in ppo.values():value.add_(100.)
-    assert switcher.select("SuperMimic") is False and not resets
-    assert switcher.select("PPO") is True and len(resets)==1
-    for name,value in actor.state_dict().items():
-        torch.testing.assert_close(value,expected_ppo[name],atol=0,rtol=0)
-    x=torch.ones(4,3)
-    torch.testing.assert_close(preview.actor(x),real.actor(x))
-    assert switcher.select("SuperMimic") is True and len(resets)==2
-    for name,value in actor.state_dict().items():
-        torch.testing.assert_close(value,sm[name],atol=0,rtol=0)
-    torch.testing.assert_close(preview.actor(x),real.actor(x))
-    assert preview.actor is real.actor and switcher.name=="SuperMimic"
-    assert switcher.select("SuperMimic") is False and len(resets)==2
-
-
-@pytest.mark.parametrize("invalid",["unknown","",None])
-def test_invalid_policy_selection_cannot_mutate_actor_or_reset_live_state(invalid):
-    actor=torch.nn.Linear(3,2)
-    before={name:value.clone() for name,value in actor.state_dict().items()}
-    resets=[]
-    real=NS(actor=actor,reset=lambda:resets.append(True))
-    switcher=viewer.PolicySwitcher(real,{name:-value for name,value in before.items()})
-    with pytest.raises(ValueError):switcher.select(invalid)
-    assert switcher.name=="SuperMimic" and not resets
-    for name,value in actor.state_dict().items():
-        torch.testing.assert_close(value,before[name],atol=0,rtol=0)
-
-
-@pytest.mark.parametrize("switch_requested,forecast_error",[(False,False),(True,False),(True,True)])
-def test_viewer_defaults_to_sm_pauses_and_queues_policy_changes(monkeypatch,tmp_path,switch_requested,forecast_error):
-    class StopViewer(Exception):pass
-    labels=[];calls={}
-    live=data()
-    model=NS(geom_group=np.array([1,2]),geom_contype=np.array([0,1]),
-        geom_conaffinity=np.array([0,1]),stat=NS(center=np.zeros(3)))
-    sim=NS(robot_root_states=torch.zeros(1,13),dof_pos=torch.zeros(1,29),dof_vel=torch.zeros(1,29))
-    real=NS(data=live,model=model,body_ids=[1],env=NS(simulator=sim),steps=0,control_dt=.02,
-        action=torch.zeros(1,29),command=NS(time_steps=torch.tensor([7])),mapping_report={})
-    real.actor=torch.nn.Linear(1,29)
-    sm={name:value.clone() for name,value in real.actor.state_dict().items()}
-    ppo={name:torch.full_like(value,.8) for name,value in sm.items()}
-    real.step=lambda:pytest.fail("The initial viewer must not advance live physics")
-    real.reset=lambda:calls.update(resets=calls.get("resets",0)+1)
-    poses={k:(live.xpos.copy(),live.xquat.copy()) for k in viewer.GHOST_STEPS}
-    forecasts=[]
-    failure=RuntimeError("forecast execution failed")
-
-    def forecast(selected):
-        forecasts.append({name:value.clone() for name,value in real.actor.state_dict().items()})
-        if forecast_error and len(forecasts)>1:
-            raise failure
-        return poses
-
-    prediction=NS(iteration=16000, forecast=forecast)
-
-    class GUI:
-        def add_dropdown(self,label,*,options,initial_value):
-            assert label=="控制教师" and tuple(options)==("SuperMimic","PPO")
-            assert initial_value=="SuperMimic"
-            handle=NS(value=initial_value)
-            handle.on_update=lambda callback:setattr(handle,"callback",callback)
-            calls["dropdown"]=handle
-            return handle
-        def add_button(self,label):
-            labels.append(label)
-            return NS(on_click=lambda callback:None)
-
-    class Server:
-        def __init__(self,**kwargs):self.gui=GUI()
-        def stop(self):calls["stopped"]=True
-
-    class Scene:
-        def __init__(self,*args,**kwargs):
-            self.camera_tracking_enabled=True;calls["scene"]=self
-        def create_visualization_gui(self,**kwargs):pass
-        def update_from_mjdata(self,selected):assert selected is live
-
-    viser=types.ModuleType("viser");viser.ViserServer=Server
-    mjviser=types.ModuleType("mjviser");mjviser.ViserMujocoScene=Scene
-    monkeypatch.setitem(sys.modules,"viser",viser)
-    monkeypatch.setitem(sys.modules,"mjviser",mjviser)
-    monkeypatch.setattr(viewer,"MujocoTeacher",lambda *args,**kwargs:real)
-    monkeypatch.setattr(viewer,"WorldPrediction",lambda *args,**kwargs:prediction)
-    monkeypatch.setattr(viewer,"ReferenceMotion",lambda *args:NS(poses=lambda selected:poses))
-    layers={}
-
-    def ghost_layer(*args,**kwargs):
-        updates=[]
-        layers[kwargs.get("path","/world_prediction")]=updates
-        return NS(update=lambda selected:updates.append(tuple(selected)))
-
-    monkeypatch.setattr(viewer,"Ghosts",ghost_layer)
-    monkeypatch.setattr(viewer.torch,"load",lambda *args,**kwargs:{"actor_model_state_dict":ppo})
-
-    def next_frame(duration):
-        calls["frames"]=calls.get("frames",0)+1
-        if switch_requested and calls["frames"]==1:
-            handle=calls["dropdown"]
-            handle.value="PPO"
-            handle.callback(NS(target=handle))
-            # The UI callback only enqueues. Actor mutation/reset/forecasting
-            # must wait for the main simulation loop to consume that event.
-            assert not calls.get("resets") and len(forecasts)==1
-            for name,value in real.actor.state_dict().items():
-                torch.testing.assert_close(value,sm[name],atol=0,rtol=0)
-            return
-        raise StopViewer()
-
-    monkeypatch.setattr(viewer.time,"sleep",next_frame)
-    monkeypatch.setattr(sys,"argv",["viewer","--run",str(tmp_path),"--ppo-checkpoint",str(tmp_path/"ppo.pt")])
-    with pytest.raises(RuntimeError if forecast_error else StopViewer) as raised:
-        viewer.main()
-    if forecast_error:
-        assert raised.value is failure and calls["stopped"]
-        assert calls["frames"]==1 and len(forecasts)==2
-        return
-    assert labels==["启动 / 暂停策略","重置到参考起点"]
-    assert calls["dropdown"].value==("PPO" if switch_requested else "SuperMimic")
-    assert len(forecasts)==(2 if switch_requested else 1)
-    for name,value in forecasts[-1].items():
-        torch.testing.assert_close(value,(ppo if switch_requested else sm)[name],atol=0,rtol=0)
-    assert calls.get("resets",0)==int(switch_requested)
-    assert set(layers)=={"/world_prediction","/reference_motion"}
-    assert len(layers["/world_prediction"])==len(layers["/reference_motion"])==len(forecasts)
-    assert not list(tmp_path.iterdir())  # Opening the viewer does not archive reports or predictions.
-    assert calls["scene"].camera_tracking_enabled is False and calls["stopped"]
-    assert real.command.time_steps.item()==7 and not real.action.any() and live.time==0.

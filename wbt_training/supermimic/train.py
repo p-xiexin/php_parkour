@@ -9,12 +9,12 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from .environment import make_environment_config
-from .logger import create_training_run
-from .trainer import Trainer
+from .env.environment import make_environment_config
+from .utils.logger import create_training_run
+from .training.trainer import Trainer
 
 
-@hydra.main(version_base="1.3", config_path="configs", config_name="teachers")
+@hydra.main(version_base="1.3", config_path="configs", config_name="train")
 def main(config: DictConfig):
     OmegaConf.resolve(config)
     output = (
@@ -27,14 +27,11 @@ def main(config: DictConfig):
     started = time.monotonic()
     if not 0 < config.schedule.utd <= 1:
         raise ValueError("UTD must be in (0,1]")
-    if config.checkpoint.world_model_init and config.checkpoint.resume:
-        raise ValueError("World-only transfer cannot be combined with full resume")
     if (output / "last.pt").exists() and not config.checkpoint.resume:
         raise ValueError("Existing run: specify checkpoint.resume= rather than overwriting it")
     torch.set_num_threads(4)
     torch.set_float32_matmul_precision("high")
     torch.backends.cuda.matmul.allow_tf32 = True
-    selected = next((teacher for teacher in config.curriculum.teachers if teacher.name == config.teacher))
     # W&B 在训练随机种子设置前初始化，训练过程中只接收日志。
     run, _ = create_training_run(config, {
         "policy_mlp_dtype": "float32",
@@ -42,19 +39,18 @@ def main(config: DictConfig):
         "world_mlp_dtype": "bfloat16" if config.model.world_bf16 else "float32",
         "float32_matmul_precision": torch.get_float32_matmul_precision(),
     })
-    app = None
+    app = trainer = None
     try:
         random.seed(config.train.seed)
         np.random.seed(config.train.seed)
         torch.manual_seed(config.train.seed)
-        env_config, boxes, case_ids, clip_ids, variant_ids = make_environment_config(
+        env_config, case_ids, clip_ids, variant_ids = make_environment_config(
             config.teacher,
             config.env.num_envs,
             config.train.seed,
             output,
-            registry=selected.registry,
+            registry=config.data.registries,
             variants=config.data.num_variants,
-            max_boxes=config.data.max_boxes,
             headless=config.env.headless,
         )
         env_config.save_config(str(output / "resolved-config.yaml"))
@@ -65,7 +61,7 @@ def main(config: DictConfig):
         from holosoma.utils.sim_utils import setup_simulation_environment, close_simulation_app
         env, _, app = setup_simulation_environment(env_config)
         trainer = Trainer(
-            config, env, env_config, boxes, case_ids, clip_ids, variant_ids,
+            config, env, env_config, case_ids, clip_ids, variant_ids,
             started=started, run=run,
         )
         trainer.train()
@@ -77,6 +73,8 @@ def main(config: DictConfig):
     else:
         run.finish()
     finally:
+        if trainer is not None:
+            trainer.capture.close()
         if app is not None:
             close_simulation_app(app)
 

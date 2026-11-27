@@ -2,7 +2,7 @@
 import xml.etree.ElementTree as ET
 import torch
 from torch import nn
-from wbt_training.supermimic.geometry import quat_mul, quat_rotate, vector_quat
+from wbt_training.supermimic.env.geometry import quat_mul, quat_rotate, vector_quat
 
 class SerialKinematics(nn.Module):
     def __init__(self, urdf: str, joints: list[str], bodies: list[str]):
@@ -86,4 +86,3 @@ class SerialKinematics(nn.Module):
             torch.stack([v_links_w[i]+torch.cross(omega_links_w[i], quat_rotate(quat_links_wb[i], com_b[:, i]), dim=-1) for i in ids], 1),
             torch.stack([omega_links_w[i] for i in ids], 1),
         )
-

@@ -8,8 +8,8 @@ import numpy as np
 import torch
 from holosoma.utils.rotations import quat_apply, quat_inverse, quat_mul, yaw_quat
 
-from ..data import reference_motion, reference_scene, scanner_ray_starts
-from ..environment import action_targets
+from ..env.data import reference_motion, reference_scene, scanner_ray_starts
+from ..env.environment import action_targets
 
 
 def resolve(path):
@@ -122,7 +122,7 @@ class MujocoTeacher:
         command=MotionCommand.__new__(MotionCommand)
         motion_cfg=cfg.command.setup_terms["motion_command"].params["motion_config"]
         command.motion_cfg=View(**motion_cfg) if isinstance(motion_cfg,dict) else motion_cfg
-        motion_data, mesh, _, frame_layout = reference_scene(cfg)
+        motion_data, mesh, frame_layout = reference_scene(cfg)
         command.motion = reference_motion(motion_data, aliases, cfg.robot.dof_names)
         # Preserve the fp32 world vertices used by Isaac, then work in fp64.
         mesh.vertices = np.asarray(mesh.vertices, dtype=np.float32).astype(np.float64)

@@ -184,3 +184,33 @@ def test_evaluation_and_php_global_reset_do_not_change_learned_sampling():
     for name, value in before.items():
         torch.testing.assert_close(getattr(sampler, name), value, rtol=0, atol=0)
     assert sampler._step == 0 and not sampler.metrics
+
+
+def test_command_rewards_do_not_change_reference_sampling_distribution():
+    full = return_sampler_fixture(num_envs=4, horizon=2)
+    reference = return_sampler_fixture(num_envs=2, horizon=2)
+    full.reference_envs = torch.tensor([True, True, False, False])
+    frames = torch.tensor([0, 4, 7, 9])
+    rewards = torch.tensor([.2, .3, -1e5, 1e5])
+    for _ in range(2):
+        record(full, frames=frames, rewards=rewards)
+        record(reference, frames=frames[:2], rewards=rewards[:2])
+    for key in ("value", "count", "effort", "probabilities"):
+        torch.testing.assert_close(getattr(full, key), getattr(reference, key))
+
+
+def test_command_resets_use_original_full_axis_uniform_sampling_and_rng():
+    sampler = return_sampler_fixture()
+    sampler.probabilities[:] = torch.tensor([1., 0., 0., 0.])
+    sampler.uniform_reset = True
+    rng = torch.get_rng_state()
+    expected = torch.randint(sampler.frame_count, (2000,))
+    expected_rng = torch.get_rng_state()
+    torch.set_rng_state(rng)
+    actual = sampler.sample_global_time_steps(2000)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+    assert actual.unique().tolist() == list(range(sampler.frame_count))
+    torch.testing.assert_close(sampler.probabilities, torch.tensor([1., 0., 0., 0.]))
+    sampler.uniform_reset = False
+    assert sampler.sample_global_time_steps(100).max() < 3

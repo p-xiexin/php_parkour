@@ -1,0 +1,21 @@
+# @package _global_
+model:
+  world:
+    _target_: wbt_training.supermimic.world_model.model.WorldModel
+    terrain_dim: 32
+    heightmap_shape:
+    - 15
+    - 23
+    hidden:
+    - 2048
+    - 2048
+    - 2048
+    depth_dim: ${model.policy.depth_dim}
+    depth_hidden:
+    - 256
+    - 256
+  world_bf16: true
+loss:
+  _target_: wbt_training.supermimic.world_model.wm_loss.WorldModelLoss
+  depth_weight: 1.0
+  depth_stat_rate: 0.01

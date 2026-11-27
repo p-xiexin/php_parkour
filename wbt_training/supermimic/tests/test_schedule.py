@@ -3,18 +3,21 @@ from pathlib import Path
 
 import pytest
 import torch
+from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
-from omegaconf import OmegaConf
+
+from wbt_training.supermimic.tests.helpers import reference_parameter_groups
 
 
 @pytest.mark.parametrize("utd", [.4, .3, 1.])
 def test_schedule_preserves_collection_ratio_and_fixed_official_learning_rates(utd):
-    cfg = OmegaConf.load(Path(__file__).resolve().parents[1]/"configs/teachers.yaml")
+    with initialize_config_dir(version_base='1.3', config_dir=str(Path(__file__).resolve().parents[1]/'configs')):
+        cfg = compose(config_name='train')
     cfg.schedule.utd = utd
     optimizer_groups = []
     for name in ('world', 'actor', 'critic'):
         model = torch.nn.Sequential(torch.nn.Linear(2,3),torch.nn.Linear(3,3),torch.nn.Linear(3,1))
-        optimizers = instantiate(cfg.optimizer[name], modules=[model], device='cpu', _convert_='all')
+        optimizers = instantiate(cfg.optimizer[name], parameter_groups=reference_parameter_groups([model]), device='cpu', _convert_='all')
         assert len(optimizers) == 2  # Adam and hidden-matrix Muon share the fixed base LR.
         assert cfg.optimizer[name].lr == .0002
         optimizer_groups.extend(group for optimizer in optimizers for group in optimizer.param_groups)
@@ -35,7 +38,8 @@ def test_schedule_preserves_collection_ratio_and_fixed_official_learning_rates(u
 
 
 def test_schedule_resume_preserves_fractional_collection_phase():
-    cfg = OmegaConf.load(Path(__file__).resolve().parents[1]/"configs/teachers.yaml")
+    with initialize_config_dir(version_base='1.3', config_dir=str(Path(__file__).resolve().parents[1]/'configs')):
+        cfg = compose(config_name='train')
     schedule = instantiate(cfg.schedule)
     for it in range(3):
         schedule.step(it)

@@ -1,4 +1,4 @@
-"""MuJoCo teacher visualization with predicted and reference poses."""
+"""PPO 对照可视化：蓝色参考与橙色世界模型预测。"""
 from __future__ import annotations
 
 import argparse
@@ -14,34 +14,12 @@ import torch
 from holosoma.utils.inference_helpers import get_urdf_text_from_robot_config
 
 from .mujoco import MujocoTeacher
-from ..environment import action_targets
-from ..geometry import HeightMap
-from ..data import prepare_heightmap
-from ..checkpoint import load_world_model
+from ..env.environment import action_targets
+from ..env.geometry import HeightMap
+from ..env.data import prepare_heightmap
+from ..world_model.model import WorldModel
 
 GHOST_STEPS = tuple(range(4, 33, 4))
-POLICY_NAMES = ('SuperMimic', 'PPO')
-
-
-class PolicySwitcher:
-    """Swap weights on the shared live/forecast actor, with a clean start."""
-    def __init__(self, real, ppo_state_dict):
-        self.real = real
-        self.weights = {
-            'SuperMimic': {k:v.detach().clone() for k,v in real.actor.state_dict().items()},
-            'PPO': {k:v.detach().clone() for k,v in ppo_state_dict.items()},
-        }
-        self.name = 'SuperMimic'
-
-    def select(self, name):
-        if name not in self.weights:
-            raise ValueError(f'Unknown teacher: {name}')
-        if name == self.name:
-            return False
-        self.real.actor.load_state_dict(self.weights[name], strict=True)
-        self.real.reset()
-        self.name = name
-        return True
 
 
 def prediction_copy(real):
@@ -88,7 +66,8 @@ class WorldPrediction:
         # Hold one inode while the main trainer atomically replaces last.pt.
         with checkpoint.open('rb') as stream:
             saved = torch.load(stream, map_location='cpu', weights_only=False)
-        self.model = load_world_model(saved).eval().requires_grad_(False)
+        self.model = WorldModel(**saved["model_config"]).eval().requires_grad_(False)
+        self.model.load_state_dict(saved["world_model"])
         self.iteration = int(saved['counters']['iteration'])
         config = saved['training_config']['data']
         heights, valid, origins = prepare_heightmap(
@@ -131,7 +110,8 @@ class WorldPrediction:
             a = real.actor.act_inference(self.preview.observation())
             u = action_targets(self.preview.env, a, self.preview.default)
             z_terrain = self.geometry(s_hat, self.origin, torch.tensor([f + t - 1]))
-            s_hat = self.model(s_hat, u, z_terrain, self.context)
+            s_wm, _, z = self.model.encode_inputs(s_hat, u, z_terrain, self.context)
+            s_hat = self.model(s_wm, z)
             if not bool(torch.isfinite(s_hat).all()):
                 raise RuntimeError(f'Nonfinite WM state at future step {t}')
             a_prev = a
@@ -173,8 +153,10 @@ class ReferenceMotion:
 
 
 class Ghosts:
-    def __init__(self, server, model, *, path='/world_prediction', color=(255, 145, 45)):
+    def __init__(self, server, model, *, path='/world_prediction', color=(255, 145, 45),
+                 steps=GHOST_STEPS):
         from mjviser.conversions import merge_geoms
+        self.steps = steps
         self.handles = []
         for body in range(1, model.nbody):
             gids = np.where((model.geom_bodyid == body) & (model.geom_group == 1) &
@@ -184,35 +166,30 @@ class Ghosts:
             mesh = merge_geoms(model, gids)
             handle = server.scene.add_batched_meshes_simple(
                 f'{path}/body-{body}', np.asarray(mesh.vertices), np.asarray(mesh.faces),
-                batched_wxyzs=np.tile([1., 0., 0., 0.], (8, 1)),
-                batched_positions=np.zeros((8, 3)), batched_colors=color,
-                batched_opacities=np.linspace(.12, .38, 8), lod='off', cast_shadow=False)
+                batched_wxyzs=np.tile([1., 0., 0., 0.], (len(steps), 1)),
+                batched_positions=np.zeros((len(steps), 3)), batched_colors=color,
+                batched_opacities=(np.linspace(.12, .38, len(steps)) if len(steps) > 1
+                                   else np.array([.4])), lod='off', cast_shadow=False)
             self.handles.append((body, handle))
 
     def update(self, poses):
         for body, handle in self.handles:
             handle.batched_positions = np.asarray([poses[k][0][body] if k in poses else
-                                                    [0., 0., -100.] for k in GHOST_STEPS])
+                                                    [0., 0., -100.] for k in self.steps])
             handle.batched_wxyzs = np.asarray([poses[k][1][body] if k in poses else
-                                               [1., 0., 0., 0.] for k in GHOST_STEPS])
+                                               [1., 0., 0., 0.] for k in self.steps])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, required=True)
     parser.add_argument('--ppo-checkpoint', type=Path, required=True)
-    parser.add_argument('--policy', choices=POLICY_NAMES, default='SuperMimic')
     parser.add_argument('--case', type=int, default=0)
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
     torch.set_num_threads(2)
-    real = MujocoTeacher(args.run/'teacher.pt', args.case)
-    ppo = torch.load(args.ppo_checkpoint, map_location='cpu', weights_only=False)
-    if ppo.get('actor_obs_normalizer_state_dict') is not None:
-        raise ValueError('This PPO teacher requires an observation normalizer')
-    policy = PolicySwitcher(real,ppo['actor_model_state_dict'])
-    policy.select(args.policy)
+    real = MujocoTeacher(args.ppo_checkpoint, args.case)
     prediction = WorldPrediction(real, args.run/'last.pt')
     reference = ReferenceMotion(real)
     poses = prediction.forecast(real)
@@ -232,8 +209,6 @@ def main():
     reference_ghosts = Ghosts(server, model, path='/reference_motion', color=(55, 140, 255))
     reference_ghosts.update(reference_poses)
     commands = queue.Queue()
-    selector = server.gui.add_dropdown('控制教师', options=POLICY_NAMES, initial_value=policy.name)
-    selector.on_update(lambda event: commands.put(('policy',event.target.value)))
     start = server.gui.add_button('启动 / 暂停策略')
     reset = server.gui.add_button('重置到参考起点')
     start.on_click(lambda _: commands.put('toggle'))
@@ -241,7 +216,7 @@ def main():
     running = False
     last_forecast_step = 0
     deadline = time.monotonic()
-    print(f'Viewer ready: http://{args.host}:{args.port} · {policy.name} · world iteration {prediction.iteration}', flush=True)
+    print(f'Viewer ready: http://{args.host}:{args.port} · PPO · world iteration {prediction.iteration}', flush=True)
     try:
         while True:
             while not commands.empty():
@@ -250,10 +225,6 @@ def main():
                     running = not running
                 elif cmd == 'reset':
                     real.reset(); running = False; last_forecast_step = -10
-                elif isinstance(cmd,tuple) and cmd[0] == 'policy':
-                    if policy.select(cmd[1]):
-                        running = False
-                        last_forecast_step = -10
             if running and not real.step():
                 running = False
             if real.steps - last_forecast_step >= 10 or (not running and real.steps != last_forecast_step):

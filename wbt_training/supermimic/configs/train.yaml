@@ -1,0 +1,20 @@
+# 每个职责模块一份配置；运行时参数路径保持不变。
+defaults:
+- policy
+- world_model
+- env
+- training
+- utils
+- _self_
+reference: HybridRobotics/supermimic@abc124c1bd5976341034668af3d12c087f2f1f55
+teacher: all
+output: null
+output_root: work/joint-depth
+hydra:
+  run:
+    dir: wbt_training/supermimic/work/hydra/${now:%Y-%m-%d_%H-%M-%S}
+  sweep:
+    dir: wbt_training/supermimic/work/hydra/multirun/${now:%Y-%m-%d_%H-%M-%S}
+    subdir: ${hydra.job.num}
+  job:
+    chdir: false

@@ -1,12 +1,14 @@
 """Compare with official SuperMimic generalized-coordinate dynamics."""
 from types import SimpleNamespace
 
+from wbt_training.supermimic.tests.helpers import world_step
+
 import pytest
 import torch
 import torch.nn.functional as F
 
-from wbt_training.supermimic.geometry import vector_quat
-from wbt_training.supermimic.world_model import WorldModel, to_reference_state
+from wbt_training.supermimic.env.geometry import vector_quat
+from wbt_training.supermimic.world_model.model import WorldModel, to_reference_state
 
 
 # Official abc124c1bd5976341034668af3d12c087f2f1f55:
@@ -126,7 +128,7 @@ def test_official_gencoord_network_integration_and_input_gradients(terrain_dim, 
     context_norm = torch.cat(((context[:, :1]-.75)/.45, -context[:, 1:30]/.01, context[:, 30:]/.05), -1)
     latent = model.terrain_encoder(terrain)
     inputs = torch.cat((rep_norm, target_norm, context_norm, latent), -1)
-    torch.testing.assert_close(model.encode_inputs(to_reference_state(state), target_q, terrain, context),
+    torch.testing.assert_close(model.encode_inputs(state, target_q, terrain, context)[2],
         inputs, atol=1e-5, rtol=3e-5)
     # Both paths share the CNN latent, MLP weights and empirical statistics;
     # the official dynamics integration remains an independent numerical oracle.
@@ -134,10 +136,10 @@ def test_official_gencoord_network_integration_and_input_gradients(terrain_dim, 
     aux = torch.cat((state[:, :3], state[:, 6:7], state[:, 3:6]), -1)
     config = SimpleNamespace(num_joints=29, substep_coeff=(decimation+1)/(2*decimation))
     expected = _physical_output(*_official_step(config, aux, rep, increment, model.dt))
-    actual = _php_physical(model(state, target_q, terrain, context))
+    actual = _php_physical(world_step(model, state, target_q, terrain, context))
     torch.testing.assert_close(actual, expected, atol=8e-7, rtol=6e-6)
     weights = torch.randn_like(actual)
-    differentiated = (state, target_q, terrain, context, *model.parameters())
+    differentiated = (state, target_q, terrain, context, *[p for name, p in model.named_parameters() if not name.startswith('depth_')])
     expected_grad = torch.autograd.grad((expected*weights).sum(), differentiated)
     actual_grad = torch.autograd.grad((actual*weights).sum(), differentiated)
     for actual_value, expected_value in zip(actual_grad, expected_grad):

@@ -1,0 +1,466 @@
+from __future__ import annotations
+
+import json
+import random
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from hydra import compose, initialize_config_dir
+from torch import nn
+
+from supermimic_refactor.imagination.learner import PolicyLearner, PolicyUpdate
+from supermimic_refactor.imagination.rollout import ImaginedTrace, _imagined_reference_goals, reference_goal
+from supermimic_refactor.policy.loss import lambda_value_targets, latent_alignment_loss
+from supermimic_refactor.replay import Replay, Transition, decode_depth
+from supermimic_refactor.utils.logging import MetricLogger
+from supermimic_refactor.world_model.loss import WorldModelLoss, depth_prediction_loss, world_model_rmse
+
+
+@pytest.mark.parametrize(("depth_camera", "depth_batch_size"), [(True, 0), (False, 6)])
+def test_camera_configuration_is_independent_of_visual_batch(monkeypatch, tmp_path, depth_camera, depth_batch_size):
+    from wbt_training.supermimic.env import data
+    from wbt_training.utils.registry import RegistryResolver
+
+    from supermimic_refactor.train import build_experiment
+
+    scene_ids = torch.tensor([0, 1])
+    monkeypatch.setattr(RegistryResolver, "resolve", lambda *_: [SimpleNamespace(directory=tmp_path)])
+    monkeypatch.setattr(data, "build_reference_scene", lambda *_: (None, None, scene_ids))
+    monkeypatch.setattr(data, "prepare_reference_box_terrain", lambda experiment, **_: experiment)
+    with initialize_config_dir(config_dir=str(Path(__file__).resolve().parents[1] / "configs"), version_base="1.3"):
+        cfg = compose(config_name="smoke", overrides=[
+            f"output={tmp_path}", "train.seed=21", f"holosoma.depth_camera={str(depth_camera).lower()}",
+            f"world_model.depth.batch_size={depth_batch_size}",
+        ])
+    experiment, layout = build_experiment(cfg)
+    assert layout is scene_ids
+    assert experiment.training.num_envs == 4
+    assert experiment.training.seed == 21
+    assert not cfg.log.wandb.enabled
+    groups = experiment.observation.groups
+    expected = {"supermimic", "supermimic_proprio"}
+    if depth_camera:
+        expected.add("depth_camera")
+    assert set(groups) == expected
+    assert set(groups["supermimic"].terms) == {"state", "applied_targets"}
+
+
+def test_trainer_reads_policy_update_from_hydra(tmp_path):
+    from supermimic_refactor.trainer import Trainer
+
+    cfg_dir = Path(__file__).resolve().parents[1] / "configs"
+    with initialize_config_dir(config_dir=str(cfg_dir), version_base="1.3"):
+        cfg = compose(config_name="smoke", overrides=[f"output={tmp_path}", "policy.update.microbatch=8"])
+    motion = SimpleNamespace(motion=object())
+    hook = SimpleNamespace(disable=lambda: None)
+    env = SimpleNamespace(
+        device="cpu", num_envs=cfg.holosoma.num_envs,
+        command_manager=SimpleNamespace(get_state=lambda _: motion),
+        simulator=SimpleNamespace(hooks=SimpleNamespace(add=lambda *_args, **_kwargs: hook)),
+    )
+    trainer = Trainer(cfg, env)
+    assert trainer.policy_update_cfg.microbatch == 8
+
+
+def test_replay_wrap_and_shared_depth_rows():
+    replay = Replay(5, 2, depth_env_ids=torch.tensor([1]), seed=17)
+    image = torch.linspace(-1., 1., 9).square().reshape(1, 1, 3, 3)
+    for frame in range(7):
+        segment_start = torch.tensor([frame in (0, 4), frame in (0, 5)])
+        state = torch.full((2, 1), float(frame))
+        replay.append(Transition(
+            state, state, state + 1, segment_start, scene_id=torch.tensor([31, 57]),
+            proprio=state, reference_frame=state[:, 0].long(), reset_start=segment_start,
+            depth=image + frame, depth_valid=torch.tensor([frame not in (1,)]),
+        ))
+    saved = replay.get_rng_state()
+    window = replay.sample_sequences(128, 2, max_depth_rows=9)
+    assert window is not None
+    rows = window["depth_rows"]
+    assert 0 < len(rows) <= 9
+    assert (window["env_ids"][rows] == 1).all()
+    assert (window["scene_id"][rows] == 57).all()
+    start = window["state"][rows, 0, 0]
+    assert window["depth_uint8"].dtype == torch.uint8
+    actual = decode_depth(window["depth_uint8"], window["depth_bounds"])
+    expected = image + (start[:, None] + torch.arange(3))[..., None, None, None]
+    torch.testing.assert_close(actual, expected, atol=.5 / 255 + 1e-7, rtol=0.)
+    assert (window["state"][:, 1] == window["next_state"][:, 0]).all()
+    assert not ((window["env_ids"] == 1) & (window["state"][:, 0, 0] == 4)).any()
+
+    replay.set_rng_state(saved)
+    for key, value in replay.sample_sequences(128, 2, max_depth_rows=9).items():
+        torch.testing.assert_close(value, window[key])
+    starts = replay.sample_starts(128, 4)
+    history = starts["history"].squeeze(-1)
+    assert (history[:, -1] == starts["reference_frame"]).all()
+    assert (history[starts["env_ids"] == 1] >= 5).all()
+    start_frames = starts["reference_frame"][starts["depth_rows"]]
+    assert starts["depth_uint8"].dtype == torch.uint8
+    start_images = decode_depth(starts["depth_uint8"], starts["depth_bounds"])
+    torch.testing.assert_close(start_images, image + start_frames[:, None, None, None], atol=.5 / 255 + 1e-7, rtol=0.)
+    if torch.cuda.is_available():
+        for batch, expected in ((window, actual), (starts, start_images)):
+            decoded = decode_depth(batch["depth_uint8"].cuda(), batch["depth_bounds"].cuda())
+            torch.testing.assert_close(decoded.cpu(), expected)
+
+
+def test_detached_visual_target_and_lambda_returns():
+    target = torch.tensor([[[0.], [2.]]], requires_grad=True)
+    pred = torch.tensor([[[1.], [3.]]], requires_grad=True)
+    loss, parts = depth_prediction_loss(pred, target)
+    torch.testing.assert_close(loss, torch.tensor(1.))
+    loss.backward()
+    torch.testing.assert_close(pred.grad, torch.ones_like(pred))
+    assert target.grad is None
+    assert not parts["loss_depth"].requires_grad
+
+    reward = torch.tensor([[2.], [3.]], requires_grad=True)
+    done = torch.tensor([[0.], [.5]])
+    value = torch.tensor([[0.], [8.], [4.]], requires_grad=True)
+    returns = lambda_value_targets(reward, done, value, .5, .5)
+    torch.testing.assert_close(returns, torch.tensor([[5.], [4.]]))
+    assert not returns.requires_grad
+
+
+def test_physical_loss_channels_and_gradient():
+    reference = torch.zeros(1, 2, 71)
+    reference[..., 6] = 1.
+    pred = reference.clone()
+    pred[0, 0, 0] = .01
+    pred[0, 0, 6] = -1.  # Opposite quaternion sign represents the same rotation.
+    pred[0, 1] = float("nan")
+    pred.requires_grad_()
+    total, terms = WorldModelLoss()(pred, reference, torch.tensor([[True, False]]))
+    torch.testing.assert_close(total, torch.tensor(1 / 70))
+    torch.testing.assert_close(terms["loss_root_orientation"], torch.tensor(0.))
+    total.backward()
+    expected = torch.zeros_like(pred)
+    expected[0, 0, 0] = 2 / (.01 * 70)
+    torch.testing.assert_close(pred.grad, expected)
+
+
+def test_actor_critic_and_alignment_update_only_own_parameters():
+    torch.manual_seed(7)
+    actor, model, critic, depth = (nn.Linear(2, 2), nn.Linear(2, 2), nn.Linear(2, 1), nn.Linear(2, 2))
+    actor_opt = torch.optim.Adam([*actor.parameters(), *depth.parameters()], lr=.01)
+    critic_opt = torch.optim.Adam(critic.parameters(), lr=.01)
+    cfg = SimpleNamespace(gamma=.99, lam=.95, microbatch=2, critic_epochs=2,
+                          critic_minibatches=2, alignment_weight=.1, cuda_graph=False)
+    batch = {"state": torch.tensor([[1., 2.], [2., 4.], [3., 6.]]), "alignment_valid": torch.zeros(3, dtype=torch.bool)}
+
+    def rollout(chunk):
+        state = chunk["state"]
+        action = actor(state)
+        next_state = model(state + action)
+        return ImaginedTrace(torch.stack((state, next_state)), action[None], torch.stack((state, next_state)))
+
+    def feedback(trace, _):
+        reward = trace.states[1:].square().mean(-1)
+        return reward, torch.zeros_like(reward)
+
+    def alignment(chunk, valid):
+        return latent_alignment_loss(depth(chunk["state"]), chunk["state"], valid)
+
+    critic_calls = []
+    handle = critic.register_forward_pre_hook(
+        lambda _, args: critic_calls.append((args[0].ndim, torch.is_grad_enabled())),
+    )
+    before = [module.weight.detach().clone() for module in (actor, model, critic, depth)]
+    update = PolicyUpdate(
+        cfg, rollout=rollout, feedback=feedback, critic=critic, actor_modules=(actor, depth),
+        frozen=(model, critic), optimizers=([actor_opt], [critic_opt]), max_step_reward=2.,
+        alignment_loss=alignment,
+    )
+    parts = update(batch)
+    handle.remove()
+    assert critic_calls[:4] == [(2, True), (3, False)] * 2
+    assert parts["actor_grad_norm"] > 0
+    assert not torch.equal(actor.weight, before[0])
+    assert torch.equal(model.weight, before[1])
+    assert not torch.equal(critic.weight, before[2])
+    assert torch.equal(depth.weight, before[3])
+    assert not actor_opt.state.get(depth.weight)
+
+    batch["alignment_valid"][0] = True
+    parts = update(batch)
+    assert parts["alignment_rows"] == 1
+    assert not torch.equal(depth.weight, before[3])
+    assert torch.equal(model.weight, before[1])
+    trained_depth = depth.weight.detach().clone()
+    depth_step = actor_opt.state[depth.weight]["step"].clone()
+    batch["alignment_valid"].zero_()
+    update(batch)
+    torch.testing.assert_close(depth.weight, trained_depth, atol=0., rtol=0.)
+    torch.testing.assert_close(actor_opt.state[depth.weight]["step"], depth_step)
+
+
+def test_remote_logging_does_not_advance_random_stream(tmp_path):
+    random.seed(20)
+    np.random.seed(20)
+    torch.manual_seed(20)
+
+    def draws():
+        return random.random(), float(np.random.random()), float(torch.rand(()))
+
+    expected = draws()
+    random.seed(20)
+    np.random.seed(20)
+    torch.manual_seed(20)
+    MetricLogger(tmp_path / "metrics.jsonl", remote_sink=lambda _: draws()).log({"loss": torch.tensor(1.)})
+    assert draws() == expected
+
+
+@pytest.mark.parametrize(("enabled", "failure"), [(False, None), (True, None), (True, "init"), (True, "log")])
+def test_wandb_upload_is_optional_and_keeps_local_metrics(monkeypatch, tmp_path, enabled, failure):
+    calls = []
+    definitions = {}
+    summary = {}
+
+    def log(record, *, step, commit):
+        assert commit
+        calls.append(("log", step, record))
+        torch.rand(())
+        if failure == "log":
+            raise RuntimeError("offline")
+
+    def finish():
+        calls.append(("finish",))
+        torch.rand(())
+
+    def init(**kwargs):
+        calls.append(("init", kwargs["project"], kwargs["mode"]))
+        torch.rand(())
+        if failure == "init":
+            raise RuntimeError("offline")
+        return SimpleNamespace(log=log, finish=finish, summary=summary,
+                               define_metric=lambda key, **kwargs: definitions.update({key: kwargs}))
+
+    monkeypatch.setitem(sys.modules, "wandb", SimpleNamespace(init=init, Settings=lambda **kwargs: kwargs))
+    cfg = SimpleNamespace(enabled=enabled, project="php-supermimic")
+    logger = MetricLogger(tmp_path / "metrics.jsonl")
+    rng = torch.get_rng_state()
+    with logger.wandb_upload(cfg):
+        logger.add_scalar("WorldModel/loss", torch.tensor(1.), global_step=8)
+        logger.log({"iteration": 8, "next_iteration": 9, "phase": "world_model", "environment_steps": 160})
+
+    expected = {"iteration": 8, "WorldModel/loss": 1., "environment_steps": 160}
+    assert json.loads(logger.path.read_text()) == expected | {
+        "phase": "world_model", "next_iteration": 9,
+    }
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert logger.remote_sink is None
+    expected_calls = [("init", "php-supermimic", "online")] if enabled else []
+    if enabled and failure != "init":
+        expected_calls.extend([("log", 8, expected), ("finish",)])
+        assert definitions["WorldModel/loss"]["step_metric"] == "iteration"
+        assert definitions["WorldModel/loss"]["summary"] == "copy"
+        assert definitions["Perf/total_fps"]["hidden"]
+        assert definitions["Perf/total_fps"]["summary"] == "copy"
+        assert summary == {"training_iteration": 9, "training_phase": "world_model"}
+    assert calls == expected_calls
+
+
+def test_logger_uses_native_episode_returns_and_both_dashboard_names(tmp_path):
+    from holosoma.agents.modules.logging_utils import LoggingHelper
+    from supermimic_refactor.trainer import Trainer
+
+    logger = MetricLogger(tmp_path / "metrics.jsonl")
+    helper = LoggingHelper(writer=logger, log_dir=tmp_path, num_envs=2, num_steps_per_env=2,
+                           num_learning_iterations=10)
+    trainer = Trainer.__new__(Trainer)
+    trainer.logger, trainer.logging_helper = logger, helper
+    trainer.num_mimic_envs = 1
+    trainer._record_environment_terms(torch.tensor([1., 2.]), torch.tensor([True, False]), {
+        "episode": {"rew_action_rate_l2": torch.tensor([.5])},
+        "to_log": {"motion/error_ref_pos": torch.tensor([1., 100.])},
+    })
+    trainer._record_environment_terms(torch.tensor([3., 4.]), torch.tensor([False, True]), {
+        "episode": {"rew_action_rate_l2": torch.tensor([1.5])},
+        "to_log": {"motion/error_ref_pos": torch.tensor([3., 100.])},
+    })
+    helper.collection_time, helper.learn_time = .2, .8
+    trainer.control = SimpleNamespace(dt=.02)
+    trainer.device, trainer.replay = torch.device("cpu"), []
+    trainer.wm_only_iterations = 0
+    trainer.counters = {"next_iteration": 1, "real_env_steps": 4}
+    trainer._log_iteration(0, 2, True, {
+        "Loss": {"reference_actor_loss": -2., "reference_valid_fraction": .6},
+        "WorldModel": {"loss": .1},
+    }, {})
+    row = json.loads(logger.path.read_text())
+    assert row["Train/mean_reward"] == 3.5
+    assert row["Train/mean_episode_length_seconds"] == .03
+    assert row["Train/mean_episode_length"] == 1.5
+    assert row["Tracking/error_ref_pos_m"] == row["Env/motion/error_ref_pos"] == 2.
+    assert row["Reward/rew_action_rate_l2"] == row["Episode/rew_action_rate_l2"] == .5
+    assert row["Runtime/collection_time_seconds"] == row["Perf/collection_time"] == .2
+    assert row["Runtime/learning_time_seconds"] == row["Perf/learning_time"] == .8
+    assert row["Runtime/total_fps"] == row["Perf/total_fps"] == 3
+    assert row["Loss/reference_actor_loss"] == -2.
+    assert row["Loss/reference_valid_fraction"] == .6
+
+
+def test_world_rmse_matches_legacy_physical_channels():
+    from wbt_training.supermimic.world_model.model import WorldModel as LegacyWorldModel
+
+    rng = torch.Generator().manual_seed(23)
+    pred = torch.randn(3, 4, 71, generator=rng, requires_grad=True)
+    ref = torch.randn(3, 4, 71, generator=rng)
+    legacy = LegacyWorldModel.physical_state_error(None, pred, ref)
+    measured = world_model_rmse(pred, ref)
+    for name, values in zip(measured, legacy.split((3, 3, 3, 3, 29, 29), -1), strict=True):
+        torch.testing.assert_close(measured[name], values.square().mean().sqrt())
+        assert not measured[name].requires_grad
+
+
+def test_collect_uses_raw_world_positions_and_aligned_reset_successors(monkeypatch):
+    from supermimic_refactor import trainer as training
+
+    def pose(*positions):
+        state = torch.zeros(3, 71)
+        state[:, 0] = torch.tensor(positions)
+        state[:, 6] = 1.
+        return state
+
+    instance = training.Trainer.__new__(training.Trainer)
+    instance.logging_helper = None
+    instance.device = torch.device("cpu")
+    instance.motion_command = SimpleNamespace(
+        time_steps=torch.tensor([0, 0, 1]), motion_end_reset=torch.zeros(3, dtype=torch.bool),
+    )
+    proprio = torch.zeros(3, 93)
+    instance.observations = {"supermimic": {"state": pose(100, 100, 100)}, "supermimic_proprio": proprio,
+                             "depth_camera": {"depth_cam": torch.ones(3, 2, 3)}}
+    instance._physics_hook = SimpleNamespace(enable=lambda: None, disable=lambda: None)
+    instance._previous_step = instance._frame_end_snapshot = None
+    instance._real_actions = lambda *_: torch.zeros(3, 29)
+    instance.history = torch.zeros(3, 10, 93)
+    instance.frame_scene_ids = torch.tensor([4, 4, 9])
+    instance.num_mimic_envs, instance.camera_latency = 1, 4
+    instance.camera_wait = torch.zeros(2, dtype=torch.long)
+    target = torch.ones(3, 29)
+    env = instance.env = SimpleNamespace(
+        dr_episode_count=torch.zeros(3, dtype=torch.long), episode_length_buf=torch.tensor([5, 4, 3]),
+        raw=pose(400, 500, 600), target=target,
+    )
+    monkeypatch.setattr(training, "physical_state", lambda env: env.raw.clone())
+    monkeypatch.setattr(training, "applied_targets", lambda env: env.target.clone())
+
+    def step(_):
+        env.raw = pose(401, 501, 601)
+        env.target = target * 2
+        instance._capture_frame_end()
+        done = torch.tensor([False, True, False])
+        instance.motion_command.motion_end_reset[:] = torch.tensor([False, False, True])
+        instance.motion_command.time_steps[:] = torch.tensor([1, 2, 2])
+        extras = {"final_observations": {"supermimic": {"state": env.raw.clone(), "applied_targets": env.target.clone()}}}
+        env.raw = pose(401, 701, 801)
+        env.target = target * torch.tensor([[2.], [3.], [4.]])
+        env.dr_episode_count += done
+        env.episode_length_buf += 1
+        env.episode_length_buf[done] = 0
+        return instance.observations, torch.zeros(3), done, extras
+
+    env.step = step
+    transition, _ = instance.collect()
+    torch.testing.assert_close(transition.state[:, 0], torch.tensor([400., 500., 600.]))
+    torch.testing.assert_close(transition.next_state[:, 0], torch.tensor([401., 501., 601.]))
+    torch.testing.assert_close(transition.applied_targets, target * 2)
+    torch.testing.assert_close(transition.scene_id, torch.tensor([4, 4, 4]))
+    assert transition.depth_valid.tolist() == [True, True]
+    transition, _ = instance.collect()
+    assert transition.segment_start.tolist() == [False, True, True]
+    assert transition.reset_start.tolist() == [False, True, True]
+    assert transition.depth_valid.tolist() == [True, False]
+    torch.testing.assert_close(transition.scene_id, torch.tensor([4, 9, 9]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph requires CUDA")
+def test_joint_policy_graph_matches_eager_through_alignment_fallback():
+    torch.manual_seed(40)
+    cfg = SimpleNamespace(gamma=.99, lam=.95, microbatch=2, critic_epochs=2,
+                          critic_minibatches=2, alignment_weight=.1)
+    state = torch.tensor([[1., 2.], [2., 4.]], device="cuda")
+    reference = {"state": state}
+    command = {"state": state, "alignment_valid": torch.zeros(2, dtype=torch.bool, device="cuda")}
+
+    def build(*, cuda_graph):
+        actor, head, depth = (nn.Linear(2, 2).cuda() for _ in range(3))
+        critics = tuple(nn.Linear(2, 1).cuda() for _ in range(2))
+        modules = (actor, head, depth, *critics)
+        optimizers = tuple(torch.optim.Adam(params, lr=.01, fused=True, capturable=True) for params in (
+            actor.parameters(), [*head.parameters(), *depth.parameters()], critics[0].parameters(), critics[1].parameters(),
+        ))
+
+        def rollout(chunk, *, command_branch):
+            s = chunk["state"]
+            action = actor(head(s) if command_branch else s)
+            successor = s + action + torch.rand_like(s) * .01
+            return ImaginedTrace(torch.stack((s, successor)), action[None], torch.stack((s, successor)))
+
+        def feedback(trace, _):
+            reward = trace.states[1:].square().mean(-1)
+            return reward, torch.zeros_like(reward)
+
+        def alignment(chunk, valid):
+            return latent_alignment_loss(depth(chunk["state"]), chunk["state"], valid)
+
+        mimic = PolicyUpdate(
+            cfg, rollout=lambda batch: rollout(batch, command_branch=False), feedback=feedback,
+            critic=critics[0], actor_modules=(actor,), frozen=(critics[0],),
+            optimizers=([optimizers[0]], [optimizers[2]]), max_step_reward=4.,
+        )
+        guide = PolicyUpdate(
+            cfg, rollout=lambda batch: rollout(batch, command_branch=True), feedback=feedback,
+            critic=critics[1], actor_modules=(head, depth), frozen=(actor, critics[1]),
+            optimizers=([optimizers[1]], [optimizers[3]]), max_step_reward=4., alignment_loss=alignment,
+        )
+        return PolicyLearner(mimic, guide, modules=modules, cuda_graph=cuda_graph), modules, optimizers
+
+    eager, source_modules, source_opts = build(cuda_graph=False)
+    graph, captured_modules, captured_opts = build(cuda_graph=True)
+    for source, destination in zip(source_modules, captured_modules, strict=True):
+        destination.load_state_dict(source.state_dict())
+    for valid, graphs in ((False, 0), (True, 1), (False, 1), (True, 1)):
+        command["alignment_valid"][0] = valid
+        rng = torch.cuda.get_rng_state()
+        expected = eager((reference, command))
+        after_eager = torch.cuda.get_rng_state()
+        torch.cuda.set_rng_state(rng)
+        actual = graph((reference, command))
+        assert len(graph.graph.graphs) == graphs
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(torch.cuda.get_rng_state(), after_eager)
+        for source, destination in zip(source_modules, captured_modules, strict=True):
+            torch.testing.assert_close(destination.state_dict(), source.state_dict())
+        for source, destination in zip(source_opts, captured_opts, strict=True):
+            torch.testing.assert_close(destination.state_dict(), source.state_dict())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Hot-path compile targets CUDA")
+def test_compiled_mimic_goal_preserves_values_gradients_and_noise():
+    torch.manual_seed(87)
+    device = torch.device("cuda")
+    start_pos = torch.randn(4, 3, device=device, requires_grad=True)
+    start_quat = torch.randn(4, 4, device=device, requires_grad=True)
+    ref = {"ref_pos_w": torch.randn(4, 3, device=device), "ref_quat_w": torch.randn(4, 4, device=device),
+           "joint_pos": torch.randn(4, 29, device=device), "joint_vel": torch.randn(4, 29, device=device)}
+    rng = torch.cuda.get_rng_state()
+    value = reference_goal(ref, start_pos, start_quat, noisy=False)
+    target = reference_goal(ref, start_pos, start_quat, noisy=True)
+    after_eager = torch.cuda.get_rng_state()
+    grad = torch.autograd.grad(target.square().sum(), (start_pos, start_quat))
+
+    torch.cuda.set_rng_state(rng)
+    compiled, compiled_value = _imagined_reference_goals(ref, start_pos, start_quat)
+    compiled_grad = torch.autograd.grad(compiled.square().sum(), (start_pos, start_quat))
+    torch.testing.assert_close(compiled, target)
+    torch.testing.assert_close(compiled_value, value)
+    torch.testing.assert_close(compiled_grad, grad)
+    torch.testing.assert_close(torch.cuda.get_rng_state(), after_eager)
+    assert not compiled_value.requires_grad

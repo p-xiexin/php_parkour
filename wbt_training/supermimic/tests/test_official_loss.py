@@ -1,14 +1,16 @@
 """Official generalized-coordinate loss: channels, scaling, masks and gradients."""
 from types import SimpleNamespace
 
+from wbt_training.supermimic.tests.helpers import world_step
+
 import pytest
 import torch
 
-from wbt_training.supermimic.geometry import vector_quat
+from wbt_training.supermimic.env.geometry import vector_quat
 from wbt_training.supermimic.tests.test_reference_world_model import _matrix
 from wbt_training.supermimic.tests.test_world_model import network, samples
-from wbt_training.supermimic.wm_loss import WorldModelLoss
-from wbt_training.supermimic.world_model import WorldModel
+from wbt_training.supermimic.world_model.wm_loss import WorldModelLoss
+from wbt_training.supermimic.world_model.model import WorldModel
 
 
 def official_loss(predicted, target):
@@ -86,22 +88,21 @@ def test_masked_sequence_matches_official_loss_gradients_and_fullgraph():
     next_states.requires_grad_(True)
     targets.requires_grad_(True)
     mask = torch.tensor([[True, True, True], [True, True, False], [True, False, False]])
-    state_valid = mask.clone()
-    state_valid[0, 1] = False
+    mask[0, 1:] = False
     task = SimpleNamespace(world_geometry=lambda s, o, f: terrain[:, 0])
-    criterion = WorldModelLoss(model, task)
+    criterion = WorldModelLoss(model, task.world_geometry, depth_encoder=None)
     raw = dict(state=states, next_state=next_states, target_q=targets, context=context,
         env_origin=torch.zeros(3, 3, 3), frame=torch.zeros(3, 3, dtype=torch.long),
-        mask=mask.float(), state_valid=state_valid)
+        mask=mask.float())
     batch = criterion.prepare_batch(raw)
-    valid = mask & state_valid
+    valid = mask
     s_hat = states[:, 0]
     predictions = []
     for t in range(3):
-        s_hat = model(s_hat, targets[:, t], terrain[:, 0], context[:, t])
+        s_hat = world_step(model, s_hat, targets[:, t], terrain[:, 0], context[:, t])
         predictions.append(s_hat)
     expected = official_loss(torch.stack(predictions, 1)[valid], next_states[valid])
-    differentiated = (next_states, targets, *model.parameters())
+    differentiated = (next_states, targets, *[p for name, p in model.named_parameters() if not name.startswith('depth_')])
     expected_grad = torch.autograd.grad(expected, differentiated)
     actual = criterion.loss_terms(batch)
     actual_grad = torch.autograd.grad(actual, differentiated)

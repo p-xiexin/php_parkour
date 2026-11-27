@@ -4,12 +4,12 @@ SUPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SUPER_DIR/../.." && pwd)"
 module="train"
 case "${1:-}" in
-  train_teachers|viewer)
+  viewer|command_viewer)
     module="tools.$1"
     shift
     ;;
 esac
-if [[ "$module" == "tools.viewer" ]]; then
+if [[ "$module" == "tools.viewer" || "$module" == "tools.command_viewer" ]]; then
   python_bin="$REPO_DIR/.venv-mjviser/bin/python"
 else
   export ENV_NAME=embodied

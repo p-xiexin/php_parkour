@@ -1,0 +1,21 @@
+# @package _global_
+model:
+  policy:
+    _target_: wbt_training.supermimic.policy.model.Policy
+    history_length: 10
+    reference_dim: 67
+    action_dim: 29
+    latent_dim: 32
+    depth_dim: 32
+    encoder_hidden:
+    - 256
+    - 256
+    decoder_hidden:
+    - 512
+    - 256
+    - 128
+  value:
+    _target_: wbt_training.supermimic.policy.model.ValueNetwork
+    hidden:
+    - 256
+    - 128

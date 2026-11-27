@@ -4,9 +4,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from wbt_training.supermimic.imagination import ImaginedRollout, TensorTask
-from wbt_training.supermimic.replay import ReplayBuffer
-from wbt_training.supermimic.wm_loss import WorldModelLoss
+from wbt_training.supermimic.env.task import TensorTask
+from wbt_training.supermimic.training.replay import ReplayBuffer
+from wbt_training.supermimic.world_model.wm_loss import WorldModelLoss
 
 @pytest.mark.parametrize("masked", [False, True])
 def test_world_batch_preserves_physical_targets_and_sampling_mask(masked):
@@ -18,7 +18,6 @@ def test_world_batch_preserves_physical_targets_and_sampling_mask(masked):
         "env_origin": origins,
         "frame": frames,
         "next_state": torch.randn(2, 3, 71),
-        "state_valid": torch.ones(2, 3, dtype=torch.bool),
         "target_q": torch.randn(2, 3, 29),
         "mask": torch.ones(2, 3),
     }
@@ -26,14 +25,13 @@ def test_world_batch_preserves_physical_targets_and_sampling_mask(masked):
         raw["mask"] = torch.tensor([[1., 1., 0.], [1., 0., 0.]])
     original = {name: value.clone() for name, value in raw.items()}
 
-    prepared = WorldModelLoss(None, None).prepare_batch(raw)
+    prepared = WorldModelLoss(None, None, depth_encoder=None).prepare_batch(raw)
     fields = {
         "target_states": "next_state",
         "applied_targets": "target_q",
         "context": "context",
         "origins": "env_origin",
         "frames": "frame",
-        "state_valid": "state_valid",
         "mask": "mask",
     }
     assert set(prepared) == set(fields) | {"initial_state"}
@@ -46,14 +44,14 @@ def test_world_batch_preserves_physical_targets_and_sampling_mask(masked):
 
 
 def empty_replay(num_envs=6):
-    return ReplayBuffer(8, num_envs, state_dim=71, action_dim=29, body_count=14,
-                        link_count=32, actor_dim=4, critic_dim=5)
+    return ReplayBuffer(8, num_envs, state_dim=71, action_dim=29, body_count=14, link_count=32, proprio_dim=93, depth_start=0)
 
 
 def parameters(replay, value=0.):
     n = replay.num_envs
-    return dict(env_origin=torch.zeros(n,3), default_dof_pos=torch.zeros(n,29),
-                context=torch.full((n,33),value), com_offsets=torch.zeros(n,32,3))
+    result = dict(env_origin=torch.zeros(n,3), default_dof_pos=torch.zeros(n,29),
+                  context=torch.full((n,33),value), com_offsets=torch.zeros(n,32,3))
+    return result
 
 
 def transition(replay, tick):
@@ -61,8 +59,9 @@ def transition(replay, tick):
     data['state'][:,0] = tick; data['next_state'][:,0] = tick+1
     data['state'][:,6] = data['next_state'][:,6] = 1
     data['frame'].fill_(tick); data['episode_step'].fill_(tick)
-    for name in ('continuous','state_valid','observation_valid'):data[name].fill_(True)
+    for name in ('continuous','observation_valid'):data[name].fill_(True)
     data['continuous'].fill_(tick>0)
+    data['depth'] = torch.zeros(replay.num_envs-replay.depth_start, *replay.depth.shape[2:])
     return data
 
 
@@ -76,7 +75,7 @@ def filled_replay(ticks=12):
 @pytest.mark.parametrize('ticks',[0,1,7])
 def test_insufficient_storage(ticks):
     replay=filled_replay(ticks)
-    with pytest.raises(ValueError,match='Not enough'):replay.sample_sequences(8,8)
+    with pytest.raises(ValueError,match='Not enough'):replay.sample_sequences(8, 8)
 
 
 @pytest.mark.parametrize('ticks',[8,12,25])
@@ -85,23 +84,22 @@ def test_ring_and_uniform_sequence_sampling(ticks):
     slots=replay.order()
     torch.testing.assert_close(replay.fields['frame'][slots,0],torch.arange(ticks-8,ticks))
     torch.manual_seed(3)
-    batch=replay.sample_sequences(2000,4)
+    batch=replay.sample_sequences(2000, 4)
     assert 'train_start' not in batch and 'validation_start' not in batch
     assert batch['mask'].eq(1).all()
     assert set(batch['frame'][:,0].tolist())==set(range(ticks-8,ticks-3))
     torch.testing.assert_close(batch['frame'][:,1:]-batch['frame'][:,:-1],torch.ones(2000,3,dtype=torch.long))
 
 
-@pytest.mark.parametrize('event',['failure','timeout','reference','push','gap','invalid_target'])
+@pytest.mark.parametrize('event',['failure','timeout','reference','push','gap'])
 def test_complete_windows_do_not_cross_boundaries_and_keep_terminal_step(event):
     replay=filled_replay(8)
     replay.fields['continuous'][4]=False
     if event=='failure':replay.fields['terminated'][3]=True
     if event=='timeout':replay.fields['truncated'][3]=True
-    if event=='invalid_target':replay.fields['state_valid'][3]=False
-    batch=replay.sample_sequences(512,4)
-    assert batch['mask'].eq(1).all() and batch['state_valid'].all()
-    assert set(batch['frame'][:,0].tolist()) == ({4} if event=='invalid_target' else {0,4})
+    batch=replay.sample_sequences(512, 4)
+    assert batch['mask'].eq(1).all()
+    assert set(batch['frame'][:,0].tolist()) == {0,4}
     initial = batch['frame'][:,0]==0
     if event=='failure':assert batch['terminated'][initial,-1].all()
     if event=='timeout':assert batch['truncated'][initial,-1].all()
@@ -115,7 +113,7 @@ def test_all_clip_layout_regions_and_environments_are_sampled_without_partitions
     replay=filled_replay(8)
     replay.fields['continuous'][4]=False  # A clip/layout change separates two legal regions.
     replay.fields['frame'][4:]+=200
-    batch=replay.sample_sequences(4096,4,fields=('frame','parameter_id'))
+    batch=replay.sample_sequences(4096, 4, fields=('frame', 'parameter_id'))
     pairs=set(zip(batch['frame'][:,0].tolist(),batch['parameter_id'][:,0].tolist()))
     assert pairs=={(frame,env) for frame in (0,204) for env in range(replay.num_envs)}
     assert batch['mask'].eq(1).all()
@@ -127,9 +125,9 @@ def test_environment_then_window_sampling_is_uniform_despite_different_window_co
     replay.fields['continuous'][:,1]=False
     replay.fields['continuous'][5:,1]=True  # One valid window: 4..7.
     replay.fields['continuous'][3,2]=False  # Two valid windows: 3..6, 4..7.
-    replay.fields['state_valid'][:,3]=False  # No valid windows for this environment.
+    replay.fields['continuous'][:,3]=False  # No valid windows for this environment.
     torch.manual_seed(113)
-    batch=replay.sample_sequences(20000,4,fields=('frame','parameter_id'))
+    batch=replay.sample_sequences(20000, 4, fields=('frame', 'parameter_id'))
     envs=batch['parameter_id'][:,0]
     frequencies=torch.bincount(envs,minlength=6).float()/len(envs)
     torch.testing.assert_close(frequencies,torch.tensor([.2,.2,.2,0.,.2,.2]),rtol=0,atol=.015)
@@ -148,43 +146,10 @@ def test_starts_respect_caller_mask_and_written_slots():
     assert sampled['state'].shape==(512,71)
 
 
-def test_parameter_groups_survive_resume_without_expanding_history():
-    replay=filled_replay(5)
-    pointers={name:value.data_ptr() for name,value in replay.fields.items()}
-    state=replay.state_dict()
-    restored=empty_replay();restored.load_state_dict(state)
-    values=parameters(restored,7.)
-    ids=restored.add_parameters(**values)
-    first=transition(restored,5);first['continuous'].zero_()
-    restored.append(first,ids)
-    values['context'].zero_()
-    for tick in (6,7):restored.append(transition(restored,tick),ids)
-    batch=restored.sample_sequences(256,3)
-    assert set(batch['frame'][:,0].tolist())=={0,1,2,5}
-    expected_context=torch.where(batch['frame'][:,0]<5,0.,7.)
-    torch.testing.assert_close(batch['context'],expected_context[:,None,None].expand(-1,3,33))
-    assert batch['mask'].eq(1).all()
-    assert len(restored.parameters['context'])==12
-    assert pointers=={name:value.data_ptr() for name,value in replay.fields.items()}
-    again=empty_replay();again.load_state_dict(restored.state_dict())
-    torch.manual_seed(4);a=restored.sample_sequences(32,3)
-    torch.manual_seed(4);b=again.sample_sequences(32,3)
-    for key in a:torch.testing.assert_close(a[key],b[key],rtol=0,atol=0)
-
-
-def test_task_filters_imagination_starts():
-    replay=filled_replay(8)
-    replay.fields['observation_valid'][2]=False
-    task=SimpleNamespace(device='cpu',max_episode_steps=7,
-        valid_imagination_start=lambda f,h:f+h<6)
-    sampled=ImaginedRollout(None, None, task, 2).sample_starts(replay, 512)
-    assert set(sampled['frame'].tolist())=={0,1,3}
-
-
 def test_sample_sequences_never_crosses_a_discontinuity():
     replay=filled_replay(8)
     replay.fields['continuous'][4]=False
-    batch=replay.sample_sequences(32,4,device='cpu')
+    batch=replay.sample_sequences(32, 4, device='cpu')
     assert batch['mask'].eq(1).all()
     assert 'validation_start' not in batch
     assert set(batch['frame'][:,0].tolist())=={0,4}
@@ -193,7 +158,7 @@ def test_sample_sequences_never_crosses_a_discontinuity():
 def test_selected_fields_preserve_samples_masks_and_random_state():
     replay = filled_replay(12)
     replay.fields['terminated'][5] = True
-    allowed = torch.ones_like(replay.fields['state_valid'])
+    allowed = torch.ones_like(replay.fields['continuous'])
     for method, args in (
         (replay.sample_sequences, (32, 4)),
         (replay.sample_starts, (32, allowed)),
@@ -227,46 +192,26 @@ def test_prefix_clip_mask_matches_per_step_rule(horizon):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_cpu_restore_takes_ownership_without_copying_replay(tmp_path):
-    original = filled_replay(12)
-    path = tmp_path / 'replay.pt'
-    torch.save(original.state_dict(), path)
-    payload = torch.load(path, map_location='cpu', weights_only=False)
-    replay = empty_replay()
-    replay.load_state_dict(payload)
-    for group in ('fields', 'parameters'):
-        for name, value in getattr(replay, group).items():
-            assert value.data_ptr() == payload[group][name].data_ptr()
-    torch.manual_seed(19)
-    expected = original.sample_sequences(32, 4)
-    torch.manual_seed(19)
-    actual = replay.sample_sequences(32, 4)
-    for name in expected:
-        torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0)
-    replay.append(transition(replay, 12), torch.arange(replay.num_envs))
-    assert replay.fields['frame'][replay.order()[-1]].eq(12).all()
-    assert original.fields['frame'][original.order()[-1]].eq(11).all()
-
-
 def test_thousand_tick_replay_memory_without_allocating_storage():
-    replay = ReplayBuffer(1000, 4096, state_dim=71, action_dim=29, body_count=14,
-                          link_count=40, actor_dim=449, critic_dim=575, device='meta')
-    assert replay.bytes == 21_778_432_000
+    replay = ReplayBuffer(1000, 4096, state_dim=71, action_dim=29, body_count=14, link_count=40, device='meta', proprio_dim=93, depth_start=0)
+    assert replay.bytes == 1000*4096*(394*4 + 6*8 + 7 + 58*87 + 2*4)
     replay.add_parameters(**{name: torch.empty(4096, *value.shape[1:], device='meta')
                              for name, value in replay.parameters.items()})
-    assert replay.bytes == 21_781_463_040
+    assert replay.bytes == 1000*4096*(394*4 + 6*8 + 7 + 58*87 + 2*4) + 4096*(3+29+33+40*3)*4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required for cross-device replay')
 def test_cpu_storage_matches_cuda_sampling_rng_and_synchronous_append():
     cpu = filled_replay(12)
-    cuda = ReplayBuffer(8, 6, **cpu.dimensions, device='cuda')
-    cuda.load_state_dict(cpu.state_dict())
+    cuda = ReplayBuffer(8, 6, state_dim=71, action_dim=29, body_count=14, link_count=32, device='cuda', proprio_dim=93, depth_start=0)
+    ids_cuda = cuda.add_parameters(**parameters(cuda))
+    for tick in range(12):
+        cuda.append(transition(cuda, tick), ids_cuda)
     for name in cpu.fields:
         assert cpu.fields[name].device.type == 'cpu'
     for kind in ('sequence', 'start'):
         def sample(replay):
-            allowed = torch.ones_like(replay.fields['state_valid'])
+            allowed = torch.ones_like(replay.fields['continuous'])
             if kind == 'sequence':
                 return replay.sample_sequences(32, 4, valid_starts=allowed, device='cuda')
             return replay.sample_starts(32, allowed, device='cuda')
@@ -279,24 +224,78 @@ def test_cpu_storage_matches_cuda_sampling_rng_and_synchronous_append():
         for name in expected:
             assert actual[name].device.type == 'cuda'
             torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0)
-    ends = torch.zeros(20, dtype=torch.bool, device='cuda')
-    ends[[9, 19]] = True
-    counts = torch.cat((ends.new_zeros(1, dtype=torch.long), ends.long().cumsum(0)))
-    task = SimpleNamespace(device='cuda', max_episode_steps=20, motion_ends=ends,
-                           motion_end_counts=counts, motion_end_counts_cpu=counts.cpu())
-    task.valid_imagination_start = lambda frames, horizon: TensorTask.valid_imagination_start(task, frames, horizon)
-    rollout = ImaginedRollout(None, None, task, 2)
-    torch.cuda.manual_seed(73)
-    expected = rollout.sample_starts(cuda, 32)
-    rng = torch.cuda.get_rng_state()
-    torch.cuda.manual_seed(73)
-    actual = rollout.sample_starts(cpu, 32)
-    assert torch.equal(torch.cuda.get_rng_state(), rng)
-    for name in expected:
-        torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0)
     data = {name: value.to('cuda') for name, value in transition(cpu, 12).items()}
     ids = cpu.add_parameters(**{name: value.to('cuda') for name, value in parameters(cpu, 9.).items()})
     cpu.append(data, ids)
     latest = cpu.order()[-1]
     assert cpu.fields['frame'][latest].eq(12).all()
     assert cpu.parameters['context'][cpu.fields['parameter_id'][latest]].eq(9).all()
+
+
+@pytest.mark.parametrize("ticks", [4, 12])
+def test_dual_history_is_causal_and_pads_after_reset_or_ring_start(ticks):
+    replay = ReplayBuffer(8, 2, state_dim=71, action_dim=29, body_count=14, link_count=32, proprio_dim=93, depth_start=0)
+    ids = replay.add_parameters(**parameters(replay))
+    for tick in range(ticks):
+        row = transition(replay, tick)
+        row["proprio"][:] = torch.tensor([tick, tick + 100.])[:, None]
+        row["branch"][:] = torch.tensor([0, 1])
+        # Environment 1 resets at the penultimate recorded tick.
+        if tick == ticks - 2:
+            row["continuous"][1] = False
+            row["history_reset"][1] = True
+        replay.append(row, ids)
+    allowed = torch.zeros(8, 2, dtype=torch.bool)
+    allowed[replay.order()[-1], 1] = True
+    batch = replay.sample_starts(7, allowed, history_length=10)
+    expected = torch.tensor([ticks - 2 + 100.] * 9 + [ticks - 1 + 100.])
+    torch.testing.assert_close(batch["history"][..., 0], expected.expand(7, -1))
+    assert batch["branch"].eq(1).all()
+    assert "history" not in replay.fields
+    # Reference slot has no reset and must not wrap from oldest to newest.
+    allowed.zero_(); allowed[replay.order()[-1], 0] = True
+    batch = replay.sample_starts(1, allowed, history_length=10)
+    first = max(0, ticks - 8)
+    expected = torch.arange(ticks - 10, ticks).clamp_min(first).float()
+    torch.testing.assert_close(batch["history"][0, :, 0], expected)
+
+
+def test_push_breaks_world_model_sequences_without_erasing_policy_history():
+    replay = ReplayBuffer(8, 2, state_dim=71, action_dim=29, body_count=14, link_count=32, proprio_dim=93, depth_start=0)
+    ids = replay.add_parameters(**parameters(replay))
+    for tick in range(8):
+        row = transition(replay, tick)
+        row["proprio"].fill_(tick)
+        row["history_reset"].fill_(tick == 0)
+        # Pushes change the physics between transitions, while retaining sensor history.
+        if tick == 4:
+            row["continuous"].zero_()
+        replay.append(row, ids)
+    allowed = torch.zeros(8, 2, dtype=torch.bool)
+    allowed[7] = True
+    batch = replay.sample_starts(5, allowed, history_length=10)
+    expected = torch.tensor([0., 0., 0., 1., 2., 3., 4., 5., 6., 7.])
+    torch.testing.assert_close(batch["history"][..., 0], expected.expand(5, -1))
+    sequences = replay.sample_sequences(128, 4)
+    assert set(sequences["frame"][:, 0].tolist()) == {0, 4}
+
+
+def test_dual_replay_reads_cached_depth_and_keeps_command_metadata():
+    replay = ReplayBuffer(8, 2, state_dim=71, action_dim=29, body_count=14, link_count=32, depth_shape=(1, 2, 3), depth_start=1, proprio_dim=93)
+    ids = replay.add_parameters(**parameters(replay))
+    for tick in range(8):
+        row = transition(replay, tick)
+        row["history_reset"].fill_(tick in (0, 4))
+        row["command"][:, 0] = tick * .1
+        row["goal_frame"][:] = 100 + tick
+        row["goal_end"][:] = 150
+        row["command_from_reference"][:] = True
+        row["depth"] = torch.full((1, 1, 2, 3), float(tick))
+        replay.append(row, ids)
+    sampled = replay.sample_starts(30, torch.ones(8, 2, dtype=torch.bool),
+        history_length=10, fields=('state', 'frame', 'command', 'goal_frame', 'goal_end', 'depth'))
+    torch.testing.assert_close(sampled['depth'][:, 0, 0, 0], sampled['frame'].float())
+    assert 'camera_history' not in sampled and 'camera_history_reset' not in sampled
+    torch.testing.assert_close(sampled["command"][:, 0], sampled["frame"] * .1)
+    assert (sampled["goal_frame"] == sampled["frame"] + 100).all()
+    assert sampled["goal_end"].eq(150).all()

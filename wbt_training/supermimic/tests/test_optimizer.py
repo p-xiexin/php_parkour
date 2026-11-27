@@ -1,4 +1,6 @@
 """参数分组与 PyTorch 2.10 Muon 更新的数值对照。"""
+from wbt_training.supermimic.tests.helpers import world_step
+
 import copy
 import math
 
@@ -6,8 +8,10 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from wbt_training.supermimic.optimizer import Muon, mlp_optimizers
-from wbt_training.supermimic.world_model import WorldModel
+from wbt_training.supermimic.tests.helpers import reference_parameter_groups
+from wbt_training.supermimic.utils.optimizer import Muon, mlp_optimizers
+from wbt_training.supermimic.world_model.model import WorldModel
+from wbt_training.supermimic.policy.model import Policy, ValueNetwork
 
 
 # Frozen PyTorch v2.10.0 torch/optim/_muon.py mathematical functions; license in NOTICE.
@@ -153,7 +157,7 @@ def test_each_mlp_middle_matrix_only_uses_muon_and_every_parameter_is_covered_on
     module.standalone = nn.Linear(2, 2)
     other = nn.Sequential(nn.Linear(3, 7), nn.GELU(), nn.Linear(7, 9), nn.Linear(9, 1))
     rng = torch.get_rng_state().clone()
-    adam, muon = mlp_optimizers([module, other], lr=2e-4, betas=(0.9, 0.95))
+    adam, muon = mlp_optimizers(reference_parameter_groups([module, other]), lr=0.0002, betas=(0.9, 0.95))
     assert torch.equal(torch.get_rng_state(), rng)
     expected = [module.actor[3].weight, module.actor[6].weight, other[2].weight]
     assert [id(p) for p in muon.param_groups[0]["params"]] == [id(p) for p in expected]
@@ -177,7 +181,7 @@ def test_each_mlp_middle_matrix_only_uses_muon_and_every_parameter_is_covered_on
 
 def test_shallow_mlp_uses_adam_with_official_world_and_critic_betas():
     module = nn.Sequential(nn.Linear(4, 8), nn.LayerNorm(8), nn.GELU(), nn.Linear(8, 2))
-    optimizers = mlp_optimizers([module], lr=2e-4)
+    optimizers = mlp_optimizers(reference_parameter_groups([module]), lr=0.0002)
     assert len(optimizers) == 1
     assert isinstance(optimizers[0], torch.optim.Adam)
     assert optimizers[0].defaults["betas"] == (0.9, 0.999)
@@ -186,12 +190,12 @@ def test_shallow_mlp_uses_adam_with_official_world_and_critic_betas():
 
 def test_world_model_cnn_uses_adam_and_is_covered_once():
     model = WorldModel(hidden=(24, 24, 16))
-    adam, muon = mlp_optimizers([model], lr=2e-4)
+    adam, muon = mlp_optimizers(model.parameter_groups(), lr=0.0002)
     adam_ids = {id(p) for p in adam.param_groups[0]['params']}
     cnn_ids = {id(p) for p in model.terrain_encoder.parameters()}
     assert cnn_ids <= adam_ids
     assert [id(p) for p in muon.param_groups[0]['params']] == [
-        id(model.dynamics[3].weight), id(model.dynamics[6].weight)]
+        id(model.dynamics[3].weight), id(model.dynamics[6].weight), id(model.depth_dynamics[3].weight)]
     all_ids = [id(p) for opt in (adam, muon) for p in opt.param_groups[0]['params']]
     assert len(all_ids) == len(set(all_ids)) == len(list(model.parameters()))
     state = torch.zeros(2, 71)
@@ -199,7 +203,7 @@ def test_world_model_cnn_uses_adam_and_is_covered_once():
     heightmap = torch.randn(2, 2, 15, 23)
     context = torch.zeros(2, 33)
     context[:, 0] = .75
-    model(state, torch.zeros(2, 29), heightmap, context).square().mean().backward()
+    world_step(model, state, torch.zeros(2, 29), heightmap, context).square().mean().backward()
     previous = [p.detach().clone() for p in model.terrain_encoder.parameters()]
     for optimizer in (adam, muon):
         optimizer.step()
@@ -219,7 +223,7 @@ def test_optimizer_list_state_restore_preserves_next_full_mlp_update():
         nn.Linear(4, 7), nn.LayerNorm(7), nn.GELU(), nn.Linear(7, 6),
         nn.GELU(), nn.Linear(6, 2),
     )
-    optimizers = mlp_optimizers([module], lr=2e-4, betas=(0.9, 0.95))
+    optimizers = mlp_optimizers(reference_parameter_groups([module]), lr=0.0002, betas=(0.9, 0.95))
     generator = torch.Generator().manual_seed(45)
     x = torch.randn(8, 4, generator=generator)
     for _ in range(3):
@@ -230,7 +234,7 @@ def test_optimizer_list_state_restore_preserves_next_full_mlp_update():
             optimizer.step()
 
     restored = copy.deepcopy(module)
-    resumed = mlp_optimizers([restored], lr=1e-3)
+    resumed = mlp_optimizers(reference_parameter_groups([restored]), lr=0.001)
     for new, old in zip(resumed, optimizers):
         new.load_state_dict(copy.deepcopy(old.state_dict()))
     for network, group in ((module, optimizers), (restored, resumed)):
@@ -269,3 +273,15 @@ def test_compiled_muon_update_matches_eager_and_keeps_momentum_storage():
             eager_optimizer.state[reference]["momentum_buffer"], rtol=1e-6, atol=1e-7,
         )
     assert compiled_optimizer.state[parameter]["momentum_buffer"].data_ptr() == pointer
+
+
+def test_network_owned_groups_preserve_membership_and_parameter_order():
+    actor = Policy(encoder_hidden=(24, 16), decoder_hidden=(24, 16, 8))
+    critic = ValueNetwork(32, hidden=(24, 16))
+    model = WorldModel(hidden=(24, 24, 16), depth_hidden=(16, 16))
+    pairs = [(actor.parameter_groups(branch), reference_parameter_groups(actor.training_modules(branch)))
+             for branch in range(2)]
+    pairs += [(network.parameter_groups(), reference_parameter_groups([network]))
+              for network in (critic, model)]
+    for actual, expected in pairs:
+        assert [[id(p) for p in group] for group in actual] == [[id(p) for p in group] for group in expected]
