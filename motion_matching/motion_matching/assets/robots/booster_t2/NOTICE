@@ -13,6 +13,9 @@ to the adjacent meshes directory; it does not change model parameters.
 The optional t2_31dof_sphere_locked.xml variant replaces fist visuals/collisions
 with the existing G1 half_sphere.obj asset from the packaged unitree_description.
 It retains all 31 joint channels, adds six constant-zero wrist joint equalities,
-and moves the hand contact helper frames to the sphere bases. Existing T2
-inertial parameters are retained; this variant is intended for kinematic
-retargeting and has not been validated as a physical hardware model.
+and moves the hand contact helper frames to the sphere bases. Its main-link
+masses and angular limits follow BoosterRobotics/booster_assets at
+12a97516f57469078707afb587a5f84c1cb110d1, robots/T2/T2_31dof/T2_31dof.urdf.
+Inertial frames and tensors, auxiliary-link masses, and collision geometry
+remain unchanged. The spherical hands are a custom variant and have not been
+validated against physical hardware.

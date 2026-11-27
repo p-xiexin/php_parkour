@@ -1,7 +1,7 @@
 """Export T2 URDF, MJCF and camera meshes for the selected wrist mode.
 
 Geometry, inertial frames and joint limits come from the versioned MJCF.
-The velocity cap is shared with the T2 training configuration.
+Motor limits and armature come from the T2 training configuration.
 """
 
 from __future__ import annotations
@@ -15,9 +15,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from wbt_training.config_values.t2_config import (
+    T2_ARMATURE,
     T2_ASSET_DIR,
+    T2_EFFORT_LIMITS,
     T2_LOCK_WRISTS,
-    T2_VELOCITY_LIMIT,
+    T2_VELOCITY_LIMITS,
     T2_WRIST_JOINT_NAMES,
     t2_robot,
 )
@@ -125,14 +127,14 @@ def export_urdf(model_path: Path, output_path: Path, *, lock_wrists: bool = Fals
                     raise ValueError(f"Nonzero joint offset on {name}")
                 ET.SubElement(target, "axis", xyz=joint.get("axis", "0 0 1"))
                 lower, upper = joint.get("range").split()
-                effort = max(abs(float(v)) for v in joint.get("actuatorfrcrange").split())
+                joint_name = joint.get("name")
                 ET.SubElement(
                     target,
                     "limit",
                     lower=lower,
                     upper=upper,
-                    effort=str(effort),
-                    velocity=str(T2_VELOCITY_LIMIT),
+                    effort=str(T2_EFFORT_LIMITS[joint_name]),
+                    velocity=str(T2_VELOCITY_LIMITS[joint_name]),
                 )
         for child in element.findall("body"):
             body(child, name)
@@ -160,6 +162,16 @@ def export_mjcf(model_path: Path, output_path: Path, *, lock_wrists: bool = Fals
                 or (child.tag == "body" and child.get("name") in IK_ONLY_BODIES)
             ):
                 parent.remove(child)
+    for joint in source.findall("worldbody/body//joint"):
+        if joint.get("type") == "free":
+            continue
+        name = joint.get("name")
+        effort = T2_EFFORT_LIMITS[name]
+        joint.set("armature", str(T2_ARMATURE[name]))
+        joint.set("actuatorfrcrange", _numbers((-effort, effort)))
+    for motor in source.findall("actuator/motor"):
+        effort = T2_EFFORT_LIMITS[motor.get("joint")]
+        motor.set("ctrlrange", _numbers((-effort, effort)))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ET.indent(source, space="  ")
     ET.ElementTree(source).write(output_path, encoding="utf-8", xml_declaration=True)

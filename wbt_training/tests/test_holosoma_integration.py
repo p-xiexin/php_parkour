@@ -1,9 +1,12 @@
 """CPU checks for PHP's integration with the Holosoma compatibility branch."""
 
+import os
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
+from holosoma.agents.ppo.ppo import PPO
 from holosoma.config_types.algo import (
     DistillationConfig,
     DistillationPPOConfig,
@@ -14,15 +17,116 @@ from holosoma.config_types.observation import (
     ObsGroupCfg,
     ObsTermCfg,
 )
+from holosoma.config_values.algo import ppo
 from holosoma.managers.observation.manager import ObservationManager
+from holosoma.managers.randomization.terms.locomotion import PushRandomizerState
 from holosoma.managers.utils import resolve_callable
+from holosoma.utils.sampler import STAGE_SETUP, TermSampler
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-from wbt_training.config_values.terrain import g1_29dof_wbt_terrain_termination
+from wbt_training.config_values.terrain import (
+    g1_29dof_wbt_terrain_termination,
+    wbt_terrain_randomization,
+)
 from wbt_training.utils.student_teacher import PhpDistillation, PhpDistillationPPO
+
+
+def _write_rank_logs(rank, root, world_size, separate_log_dir):
+    env = SimpleNamespace(
+        num_envs=1,
+        reset_all=lambda: None,
+        robot_config=SimpleNamespace(actions_dim=1),
+        observation_manager=SimpleNamespace(
+            get_obs_dims=lambda: {"actor_obs": 2, "critic_obs": 2},
+            cfg=SimpleNamespace(
+                groups={
+                    name: SimpleNamespace(history_length=1)
+                    for name in ("actor_obs", "critic_obs")
+                }
+            ),
+        ),
+    )
+    ranks = (
+        {"global_rank": rank, "local_rank": rank, "world_size": world_size}
+        if world_size > 1
+        else None
+    )
+    for algo_cls, config in (
+        (PPO, ppo.config),
+        (
+            PhpDistillationPPO,
+            DistillationPPOConfig(module=StudentTeacherModuleConfig()),
+        ),
+        (PhpDistillation, DistillationConfig(module=StudentTeacherModuleConfig())),
+    ):
+        log_dir = root / algo_cls.__name__
+        tensorboard_dir = root / "tensorboard" / algo_cls.__name__ if separate_log_dir else log_dir
+        if separate_log_dir:
+            os.environ["TENSORBOARD_LOG_DIR"] = str(tensorboard_dir)
+        else:
+            os.environ.pop("TENSORBOARD_LOG_DIR", None)
+        algo = algo_cls(env, config, log_dir, device="cpu", multi_gpu_cfg=ranks)
+        try:
+            assert str(algo.log_dir) == str(log_dir)
+            assert algo.logging_helper.log_dir == str(log_dir)
+            assert (algo.writer is not None) == (rank == 0)
+            if rank == 0:
+                reader = EventAccumulator(str(tensorboard_dir))
+            for step in range(2):
+                algo.logging_helper._logging_to_writer(
+                    step, {"loss": float(rank + step)}, {}, {}, 1, {}
+                )
+                if rank == 0:
+                    algo.writer.flush()
+                    reader.Reload()
+                    assert [e.step for e in reader.Scalars("Loss/loss")] == list(
+                        range(step + 1)
+                    )
+        finally:
+            if algo.writer is not None:
+                algo.writer.close()
+
+
+@pytest.mark.parametrize("world_size", [1, 4])
+@pytest.mark.parametrize("separate_log_dir", [False, True])
+def test_tensorboard_only_main_process_creates_event_files(tmp_path, world_size, separate_log_dir):
+    torch.multiprocessing.start_processes(
+        _write_rank_logs,
+        args=(tmp_path, world_size, separate_log_dir),
+        nprocs=world_size,
+        start_method="spawn",
+    )
+    for algo_cls in (PPO, PhpDistillationPPO, PhpDistillation):
+        log_dir = tmp_path / algo_cls.__name__
+        tensorboard_dir = tmp_path / "tensorboard" / algo_cls.__name__ if separate_log_dir else log_dir
+        if separate_log_dir:
+            assert not list(log_dir.glob("events.out.tfevents*"))
+        assert len(list(tensorboard_dir.glob("events.out.tfevents*"))) == 1
+        reader = EventAccumulator(str(tensorboard_dir)).Reload()
+        assert [e.value for e in reader.Scalars("Loss/loss")] == [0.0, 1.0]
 
 
 def observation(env, name):
     return env.observations[name]
+
+
+@pytest.mark.parametrize("interval", [(0.5, 1.0), (1.0, 3.0)])
+def test_push_schedule_preserves_fractional_seconds(interval):
+    cfg = wbt_terrain_randomization.setup_terms["push_randomizer_state"]
+    cfg = replace(cfg, params={**cfg.params, "push_interval_s": interval})
+    env = SimpleNamespace(device="cpu", num_envs=64)
+    state = PushRandomizerState(cfg, env)
+    sampler = TermSampler.bind(base_seed=42, term_name="push_randomizer_state", stage=STAGE_SETUP)
+    state.setup(sampler)
+
+    assert (state.push_interval_s >= interval[0]).all()
+    assert (state.push_interval_s <= interval[1]).all()
+    assert state.push_interval_s.std() > 0
+    # At 50 Hz, each environment becomes due at its sampled interval.
+    state.push_robot_counter[:] = (state.push_interval_s / 0.02).int() - 1
+    assert state.due_envs(0.02).numel() == 0
+    state.step(sampler)
+    assert torch.equal(state.due_envs(0.02), torch.arange(env.num_envs))
 
 
 def build_algo(algo_cls):

@@ -10,6 +10,7 @@ from holosoma.config_types.observation import (
     ObsGroupCfg,
     ObsTermCfg,
 )
+from holosoma.config_types.randomization import RandomizationTermCfg
 from holosoma.config_types.reward import RewardManagerCfg
 from holosoma.config_types.termination import TerminationManagerCfg
 from holosoma.sensors.warp.camera_config.d435i_depth_config import RsD435iConfig
@@ -28,6 +29,7 @@ from wbt_training.config_values.terrain import (
     wbt_bad_tracking,
     wbt_motion_command,
     wbt_terrain_curriculum,
+    wbt_terrain_randomization,
     wbt_terrain_reward_terms,
     wbt_timeout,
     wbt_undesired_contacts,
@@ -112,6 +114,20 @@ t2_terrain_command = replace(
         "motion_command": CommandTermCfg(
             func="holosoma.managers.command.terms.wbt:MotionCommand",
             params={"motion_config": t2_motion_config},
+        ),
+    },
+)
+t2_terrain_randomization = replace(
+    wbt_terrain_randomization,
+    setup_terms={
+        **wbt_terrain_randomization.setup_terms,
+        "randomize_mass_startup": RandomizationTermCfg(
+            func="holosoma.managers.randomization.terms.locomotion:randomize_mass_startup",
+            params={
+                "link_mass_range": [0.95, 1.05],
+                "enable_base_mass": False,
+                "recompute_inertia": True,
+            },
         ),
     },
 )

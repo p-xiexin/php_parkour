@@ -40,6 +40,7 @@ from wbt_training.config_values.t2_training import (
     t2_distill_curriculum,
     t2_distill_observation,
     t2_terrain_command,
+    t2_terrain_randomization,
     t2_terrain_reward,
     t2_terrain_termination,
 )
@@ -303,7 +304,7 @@ t2_wbt_terrain_ref = ExperimentConfig(
     robot=t2_robot,
     action=wbt_joint_pos_implicit,
     observation=wbt_terrain_observation,
-    randomization=wbt_terrain_randomization,
+    randomization=t2_terrain_randomization,
     curriculum=wbt_terrain_curriculum,
     command=t2_terrain_command,
     reward=t2_terrain_reward,

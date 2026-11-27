@@ -48,6 +48,34 @@ saved robot configuration independently of `T2_LOCK_WRISTS`.
 `config_values/t2_config.py` defines the robot; `config_values/t2_training.py`
 contains its camera and training-manager settings. `config_values/experiment.py`
 combines each robot's settings with the shared training recipe.
+New T2 runs use the motor calibration and delayed PD torque-speed envelope from
+[Booster train `83037fde`](https://github.com/BoosterRobotics/booster_train/tree/83037fde138c49cd8d6459a4b592538e6e979ffb):
+8 Hz / damping ratio 2, parallel waist/ankle conversion, and 0–8 physics-step
+command delay (0–40 ms at the default 5 ms timestep). The policy remains 50 Hz.
+PHP's unit action scale, reference data, default pose, rewards and distillation/PPO
+recipe are retained. T2 adds Booster's startup mass scaling (0.95–1.05 on all bodies,
+with matching inertia scaling) to PHP's domain randomization. The push interval is
+0.5–1.0 s. T2 link materials use friction 1,
+restitution 0, and `multiply` for both combine modes, matching Booster.
+
+Evaluation and ONNX export use the saved robot configuration; legacy implicit-PD
+builders retain their original calibration. Training resumes and teacher-guided
+distillation instead build the environment from the selected current preset.
+Matching joint counts allow old weights to load but do not restore old motor physics.
+Use teachers trained with the same motor calibration for new students; use the
+original code, configuration and assets to resume an old-calibration run.
+Regenerate assets into a **new** `PHP_T2_ASSET_DIR` when switching calibration,
+so running jobs and old checkpoints keep their original assets.
+
+Minimal actuator checks (both wrist modes, torque-speed limits, delay/reset and
+legacy calibration) use the installed IsaacSim/IsaacLab runtime on CPU, without
+creating a scene or renderer. Run in the configured training environment:
+
+```bash
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  python -m pytest -q -p no:cacheprovider wbt_training/tests/test_t2_actuator.py
+```
+
 Setup applies `holosoma_training.patch` for root-state and depth-history
 refresh after motion resets. Existing environments can apply it once with
 `git -C thirdparty/holosoma apply ../../wbt_training/holosoma_training.patch`.
@@ -64,6 +92,8 @@ source scripts/source_isaacsim_setup.sh
 
 The default Conda environment is `php`. To use another name, export
 `ENV_NAME=<name>` before setup and subsequent launches.
+Launchers also use an already active venv. `HSSIM_PYTHON` selects an explicit
+interpreter; `PHP_ENV_SCRIPT` supplies local runtime setup instead of Conda activation.
 
 The setup script passes this name to Holosoma's environment installer. Bootstrap
 uses Conda with conda-forge explicitly and does not upgrade the base environment

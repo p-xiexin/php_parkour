@@ -69,14 +69,13 @@ def launcher(tmp_path):
         "Path(os.environ['CAPTURE']).write_text(json.dumps({'tool': sys.argv[1], "
         "'args': sys.argv[2:], 'cwd': os.getcwd(), 'env': dict(os.environ)}))\n"
     )
-    for name in ("python", "torchrun"):
-        script = bin_dir / name
-        script.write_text(
-            "#!/bin/bash\n"
-            f'if [[ "$1" == "-" ]]; then exec {shlex.quote(sys.executable)} "$@"; fi\n'
-            f'exec {shlex.quote(sys.executable)} {shlex.quote(str(capture))} {name} "$@"\n'
-        )
-        script.chmod(0o755)
+    script = bin_dir / "python"
+    script.write_text(
+        "#!/bin/bash\n"
+        f'if [[ "$1" == "-" ]]; then exec {shlex.quote(sys.executable)} "$@"; fi\n'
+        f'exec {shlex.quote(sys.executable)} {shlex.quote(str(capture))} python "$@"\n'
+    )
+    script.chmod(0o755)
     (bin_dir / "nvidia-smi").write_text("#!/bin/bash\nprintf '0, 900\n1, 50\n'\n")
     (bin_dir / "nvidia-smi").chmod(0o755)
     modules = tmp_path / "modules"
@@ -370,7 +369,8 @@ def test_gpu_selection_torchrun_and_finetune_preserve_launch_controls(launcher):
         ENV_NAME="custom",
     )
     assert result.returncode == 0, result.stderr
-    assert command["tool"] == "torchrun"
+    assert command["tool"] == "python"
+    assert command["args"][:4] == ["-m", "torch.distributed.run", "--standalone", "--nnodes=1"]
     assert "--nproc_per_node=4" in command["args"]
     assert "exp:g1-wbt-terrain-warp-distill" in command["args"]
     assert option(command, "--algo.config.distillation-warmup-steps") == "17"
@@ -391,6 +391,25 @@ def test_conda_root_and_env_name_select_interpreter(launcher):
     )
     assert result.returncode == 0, result.stderr
     assert command["tool"] == "python"
+
+
+def test_active_venv_is_used_without_conda_activation(launcher):
+    result, command = launcher(
+        "run_terrain_teacher.sh", HSSIM_PYTHON=None, VIRTUAL_ENV=str(launcher.bin_dir.parent)
+    )
+    assert result.returncode == 0, result.stderr
+    assert command["tool"] == "python"
+    assert not Path(launcher.env["ACTIVATED"]).exists()
+
+
+def test_local_environment_script_replaces_conda_activation(launcher):
+    setup = launcher.tmp / "local setup.sh"
+    setup.write_text("export PHP_LOCAL_SETUP=loaded\n")
+    result, command = launcher("run_terrain_warp_distill.sh", PHP_ENV_SCRIPT=str(setup))
+    assert result.returncode == 0, result.stderr
+    assert command["env"]["PHP_LOCAL_SETUP"] == "loaded"
+    assert "exp:g1-wbt-terrain-warp-distill-finetune" in command["args"]
+    assert not Path(launcher.env["ACTIVATED"]).exists()
 
 
 def test_eval_flags_and_gpu_override(launcher):
@@ -573,7 +592,7 @@ def test_complete_training_command_parses_against_php_presets(
     assert result.returncode == 0, result.stderr
     args = command["args"]
     config = tyro.cli(
-        AnnotatedExperimentConfig, args=args[args.index("-m") + 2 :], config=TYRO_CONIFG
+        AnnotatedExperimentConfig, args=args[args.index("wbt_training.train_agent") + 1 :], config=TYRO_CONIFG
     )
     assert config.training.registry_name == launcher.registries[0]
     assert config.logger.type == expected_logger

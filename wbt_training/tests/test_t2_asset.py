@@ -33,10 +33,6 @@ def test_static_config_matches_versioned_model():
     for joint in joints:
         name = joint.get("name")
         assert t2_config.T2_JOINT_LIMITS[name] == tuple(map(float, joint.get("range").split()))
-        assert t2_config.T2_ARMATURE[name] == float(joint.get("armature"))
-        assert t2_config.T2_EFFORT_LIMITS[name] == max(
-            abs(float(value)) for value in joint.get("actuatorfrcrange").split()
-        )
     assert T2RsD435iConfig.ray_cast_bodies == {
         body.get("name"): body.get("name") + ".obj"
         for body in bodies
@@ -64,6 +60,26 @@ def test_urdf_matches_mjcf(tmp_path, lock_wrists):
     assert deployed.neq == 0
     assert deployed.nbody == 49
     np.testing.assert_allclose(deployed.body_mass.sum(), model.body_mass.sum())
+    exported = ET.parse(path).getroot()
+    for link in exported.findall("link"):
+        name = link.get("name")
+        mass = model.body(name).mass
+        np.testing.assert_allclose(float(link.find("inertial/mass").get("value")), mass)
+        np.testing.assert_allclose(deployed.body(name).mass, mass)
+    limits = {joint.get("name"): joint.find("limit") for joint in exported.findall("joint")}
+    for name in urdf.actuated_joint_names:
+        assert float(limits[name].get("effort")) == t2_config.T2_EFFORT_LIMITS[name]
+        assert float(limits[name].get("velocity")) == t2_config.T2_VELOCITY_LIMITS[name]
+        np.testing.assert_allclose(
+            [float(limits[name].get(key)) for key in ("lower", "upper")],
+            t2_config.T2_JOINT_LIMITS[name],
+        )
+        joint = deployed.joint(name)
+        np.testing.assert_allclose(deployed.jnt_range[joint.id], t2_config.T2_JOINT_LIMITS[name])
+        np.testing.assert_allclose(deployed.dof_armature[joint.dofadr], t2_config.T2_ARMATURE[name])
+        effort_range = [-t2_config.T2_EFFORT_LIMITS[name], t2_config.T2_EFFORT_LIMITS[name]]
+        np.testing.assert_allclose(deployed.jnt_actfrcrange[joint.id], effort_range)
+        np.testing.assert_allclose(deployed.actuator(name).ctrlrange, effort_range)
     rng = np.random.default_rng(42)
     for _ in range(10):
         data.qpos[:] = model.qpos0

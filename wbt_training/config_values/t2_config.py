@@ -1,7 +1,8 @@
 """T2 sphere-hand robot configurations with optional fixed wrists.
 
 Joint and body orderings match the versioned MJCF used by the motion data.
-PD gains retain the 10 Hz / damping-ratio 2 simulation baseline.
+Motor calibration follows BoosterRobotics/booster_train at 83037fde.
+Geometry and reference-data ordering stay on PHP's sphere-hand model.
 """
 
 from __future__ import annotations
@@ -11,6 +12,11 @@ import os
 from dataclasses import replace
 from pathlib import Path
 
+from holosoma.config_types.scene import (
+    IsaacSimPhysicsConfig,
+    PhysicsConfig,
+    PhysXPhysicsConfig,
+)
 from holosoma.config_values.robot import g1_29dof
 
 T2_MODEL_PATH = Path(__file__).resolve().parents[2] / (
@@ -19,7 +25,6 @@ T2_MODEL_PATH = Path(__file__).resolve().parents[2] / (
 )
 T2_IK_ONLY_BODIES = {"left_hand_contact_link", "right_hand_contact_link"}
 T2_LOCK_WRISTS = bool(int(os.environ.get("T2_LOCK_WRISTS", "0")))
-T2_VELOCITY_LIMIT = 20.0
 T2_ASSET_DIR = Path(
     os.environ.get("PHP_T2_ASSET_DIR", str(Path(__file__).resolve().parents[2] / ".local/t2_assets"))
 )
@@ -121,37 +126,37 @@ T2_31DOF_JOINT_NAMES = [
 T2_25DOF_JOINT_NAMES = [name for name in T2_31DOF_JOINT_NAMES if name not in T2_WRIST_JOINT_NAMES]
 
 T2_JOINT_LIMITS = {
-    "aa_head_yaw_joint": (-1.13446, 1.13446),
-    "head_pitch_joint": (-0.349066, 0.436332),
-    "left_shoulder_pitch_joint": (-3.05433, 1.74533),
-    "left_shoulder_roll_joint": (-1.55334, 1.55334),
-    "left_elbow_pitch_joint": (-2.0944, 2.0944),
-    "left_elbow_yaw_joint": (-2.13803, 0.0),
-    "left_wrist_pitch_joint": (-2.0944, 2.0944),
-    "left_wrist_yaw_joint": (-0.783653, 0.71384),
-    "left_wrist_roll_joint": (-1.39626, 0.959931),
-    "right_shoulder_pitch_joint": (-3.05433, 1.74533),
-    "right_shoulder_roll_joint": (-1.55334, 1.55334),
-    "right_elbow_pitch_joint": (-2.0944, 2.0944),
-    "right_elbow_yaw_joint": (0.0, 2.13803),
-    "right_wrist_pitch_joint": (-2.0944, 2.0944),
-    "right_wrist_yaw_joint": (-0.71384, 0.783653),
-    "right_wrist_roll_joint": (-0.959931, 1.39626),
-    "waist_pitch_joint": (-0.785398, 0.593412),
-    "waist_roll_joint": (-0.392699, 0.392699),
-    "waist_yaw_joint": (-2.44346, 2.44346),
-    "left_hip_pitch_joint": (-2.96706, 2.26893),
-    "left_hip_roll_joint": (-0.610865, 1.5708),
-    "left_hip_yaw_joint": (-2.79253, 2.79253),
-    "left_knee_pitch_joint": (0.0, 2.61799),
+    "aa_head_yaw_joint": (-1.099557429, 1.099557429),
+    "head_pitch_joint": (-0.314159265, 0.401425728),
+    "left_shoulder_pitch_joint": (-3.019419606, 1.710422667),
+    "left_shoulder_roll_joint": (-1.518436449, 1.518436449),
+    "left_elbow_pitch_joint": (-2.059488517, 2.059488517),
+    "left_elbow_yaw_joint": (-2.103121749, 0.0),
+    "left_wrist_pitch_joint": (-2.059488517, 2.059488517),
+    "left_wrist_yaw_joint": (-0.748746249, 0.678933079),
+    "left_wrist_roll_joint": (-1.361356817, 0.925024504),
+    "right_shoulder_pitch_joint": (-3.019419606, 1.710422667),
+    "right_shoulder_roll_joint": (-1.518436449, 1.518436449),
+    "right_elbow_pitch_joint": (-2.059488517, 2.059488517),
+    "right_elbow_yaw_joint": (0.0, 2.103121749),
+    "right_wrist_pitch_joint": (-2.059488517, 2.059488517),
+    "right_wrist_yaw_joint": (-0.678933079, 0.748746249),
+    "right_wrist_roll_joint": (-0.925024504, 1.361356817),
+    "waist_pitch_joint": (-0.750491578, 0.558505361),
+    "waist_roll_joint": (-0.357792497, 0.357792497),
+    "waist_yaw_joint": (-2.408554368, 2.408554368),
+    "left_hip_pitch_joint": (-2.932153143, 2.234021443),
+    "left_hip_roll_joint": (-0.575958653, 1.535889742),
+    "left_hip_yaw_joint": (-2.757620218, 2.757620218),
+    "left_knee_pitch_joint": (0.0, 2.583087293),
     "left_ankle_pitch_joint": (-0.6457718232379019, 0.33161255787892263),
-    "left_ankle_roll_joint": (-0.349066, 0.349066),
-    "right_hip_pitch_joint": (-2.96706, 2.26893),
-    "right_hip_roll_joint": (-1.5708, 0.610865),
-    "right_hip_yaw_joint": (-2.79253, 2.79253),
-    "right_knee_pitch_joint": (0.0, 2.61799),
+    "left_ankle_roll_joint": (-0.314159265, 0.314159265),
+    "right_hip_pitch_joint": (-2.932153143, 2.234021443),
+    "right_hip_roll_joint": (-1.535889742, 0.575958653),
+    "right_hip_yaw_joint": (-2.757620218, 2.757620218),
+    "right_knee_pitch_joint": (0.0, 2.583087293),
     "right_ankle_pitch_joint": (-0.6457718232379019, 0.33161255787892263),
-    "right_ankle_roll_joint": (-0.349066, 0.349066),
+    "right_ankle_roll_joint": (-0.314159265, 0.314159265),
 }
 
 T2_ARMATURE = {
@@ -171,58 +176,95 @@ T2_ARMATURE = {
     "right_wrist_pitch_joint": 0.007209,
     "right_wrist_yaw_joint": 0.007209,
     "right_wrist_roll_joint": 0.007209,
-    "waist_pitch_joint": 0.0443514895,
-    "waist_roll_joint": 0.08868658010000001,
+    "waist_pitch_joint": 0.0137 * 2.884254,
+    "waist_roll_joint": 0.0137 * 3.825669,
     "waist_yaw_joint": 0.0281,
     "left_hip_pitch_joint": 0.0281,
     "left_hip_roll_joint": 0.0281,
     "left_hip_yaw_joint": 0.0281,
     "left_knee_pitch_joint": 0.0281,
-    "left_ankle_pitch_joint": 0.0407491567,
-    "left_ankle_roll_joint": 0.0204327143,
+    "left_ankle_pitch_joint": 0.0137 * 2.620008,
+    "left_ankle_roll_joint": 0.0137 * 0.9734019,
     "right_hip_pitch_joint": 0.0281,
     "right_hip_roll_joint": 0.0281,
     "right_hip_yaw_joint": 0.0281,
     "right_knee_pitch_joint": 0.0281,
-    "right_ankle_pitch_joint": 0.0407491567,
-    "right_ankle_roll_joint": 0.0204327143,
+    "right_ankle_pitch_joint": 0.0137 * 2.620008,
+    "right_ankle_roll_joint": 0.0137 * 0.9734019,
 }
 
 T2_EFFORT_LIMITS = {
-    "aa_head_yaw_joint": 21.0,
-    "head_pitch_joint": 21.0,
-    "left_shoulder_pitch_joint": 70.0,
+    "aa_head_yaw_joint": 22.0,
+    "head_pitch_joint": 22.0,
+    "left_shoulder_pitch_joint": 74.0,
     "left_shoulder_roll_joint": 60.0,
     "left_elbow_pitch_joint": 60.0,
     "left_elbow_yaw_joint": 60.0,
-    "left_wrist_pitch_joint": 21.0,
-    "left_wrist_yaw_joint": 21.0,
-    "left_wrist_roll_joint": 21.0,
-    "right_shoulder_pitch_joint": 70.0,
+    "left_wrist_pitch_joint": 22.0,
+    "left_wrist_yaw_joint": 22.0,
+    "left_wrist_roll_joint": 22.0,
+    "right_shoulder_pitch_joint": 74.0,
     "right_shoulder_roll_joint": 60.0,
     "right_elbow_pitch_joint": 60.0,
     "right_elbow_yaw_joint": 60.0,
-    "right_wrist_pitch_joint": 21.0,
-    "right_wrist_yaw_joint": 21.0,
-    "right_wrist_roll_joint": 21.0,
-    "waist_pitch_joint": 60.0,
-    "waist_roll_joint": 60.0,
-    "waist_yaw_joint": 140.0,
-    "left_hip_pitch_joint": 140.0,
-    "left_hip_roll_joint": 140.0,
-    "left_hip_yaw_joint": 140.0,
-    "left_knee_pitch_joint": 140.0,
-    "left_ankle_pitch_joint": 60.0,
-    "left_ankle_roll_joint": 60.0,
-    "right_hip_pitch_joint": 140.0,
-    "right_hip_roll_joint": 140.0,
-    "right_hip_yaw_joint": 140.0,
-    "right_knee_pitch_joint": 140.0,
-    "right_ankle_pitch_joint": 60.0,
-    "right_ankle_roll_joint": 60.0,
+    "right_wrist_pitch_joint": 22.0,
+    "right_wrist_yaw_joint": 22.0,
+    "right_wrist_roll_joint": 22.0,
+    "waist_pitch_joint": 60.0 * 2.3,
+    "waist_roll_joint": 60.0 * 2.4,
+    "waist_yaw_joint": 135.0,
+    "left_hip_pitch_joint": 135.0,
+    "left_hip_roll_joint": 135.0,
+    "left_hip_yaw_joint": 135.0,
+    "left_knee_pitch_joint": 135.0,
+    "left_ankle_pitch_joint": 60.0 * 2.2,
+    "left_ankle_roll_joint": 60.0 * 1.2,
+    "right_hip_pitch_joint": 135.0,
+    "right_hip_roll_joint": 135.0,
+    "right_hip_yaw_joint": 135.0,
+    "right_knee_pitch_joint": 135.0,
+    "right_ankle_pitch_joint": 60.0 * 2.2,
+    "right_ankle_roll_joint": 60.0 * 1.2,
 }
 
-_NATURAL_FREQ = 20.0 * math.pi
+# (maximum speed, torque-curve knee) in RPM, after parallel-joint conversion.
+_MOTOR_SPEEDS = {
+    "aa_head_yaw_joint": (177.0, 122.0),
+    "head_pitch_joint": (177.0, 122.0),
+    "left_shoulder_pitch_joint": (224.0, 110.0),
+    "left_shoulder_roll_joint": (227.0, 123.0),
+    "left_elbow_pitch_joint": (227.0, 123.0),
+    "left_elbow_yaw_joint": (227.0, 123.0),
+    "left_wrist_pitch_joint": (177.0, 122.0),
+    "left_wrist_yaw_joint": (177.0, 122.0),
+    "left_wrist_roll_joint": (177.0, 122.0),
+    "right_shoulder_pitch_joint": (224.0, 110.0),
+    "right_shoulder_roll_joint": (227.0, 123.0),
+    "right_elbow_pitch_joint": (227.0, 123.0),
+    "right_elbow_yaw_joint": (227.0, 123.0),
+    "right_wrist_pitch_joint": (177.0, 122.0),
+    "right_wrist_yaw_joint": (177.0, 122.0),
+    "right_wrist_roll_joint": (177.0, 122.0),
+    "waist_pitch_joint": (227.0 * 0.5, 123.0 * 0.5),
+    "waist_roll_joint": (227.0 * 0.4, 123.0 * 0.4),
+    "waist_yaw_joint": (200.0, 59.0),
+    "left_hip_pitch_joint": (200.0, 59.0),
+    "left_hip_roll_joint": (200.0, 59.0),
+    "left_hip_yaw_joint": (200.0, 59.0),
+    "left_knee_pitch_joint": (200.0, 59.0),
+    "left_ankle_pitch_joint": (227.0 * 0.7, 123.0 * 0.7),
+    "left_ankle_roll_joint": (227.0, 123.0),
+    "right_hip_pitch_joint": (200.0, 59.0),
+    "right_hip_roll_joint": (200.0, 59.0),
+    "right_hip_yaw_joint": (200.0, 59.0),
+    "right_knee_pitch_joint": (200.0, 59.0),
+    "right_ankle_pitch_joint": (227.0 * 0.7, 123.0 * 0.7),
+    "right_ankle_roll_joint": (227.0, 123.0),
+}
+T2_VELOCITY_LIMITS = {name: speed * math.tau / 60 for name, (speed, _) in _MOTOR_SPEEDS.items()}
+T2_KNEE_VELOCITIES = {name: knee * math.tau / 60 for name, (_, knee) in _MOTOR_SPEEDS.items()}
+
+_NATURAL_FREQ = 8.0 * math.tau
 _DAMPING_RATIO = 2.0
 _STIFFNESS = {name: armature * _NATURAL_FREQ**2 for name, armature in T2_ARMATURE.items()}
 _DAMPING = {
@@ -232,27 +274,71 @@ _DAMPING = {
 
 
 def _build_t2_actuators(joint_names):
+    from wbt_training.simulators.t2_actuator import T2DelayedPDActuatorCfg
+
+    groups = {
+        "head": T2_31DOF_JOINT_NAMES[:2],
+        "arms": T2_31DOF_JOINT_NAMES[2:16],
+        "waist": T2_31DOF_JOINT_NAMES[16:19],
+        "legs": [name for name in _LOWER_BODY if "ankle" not in name],
+        "feet": [name for name in _LOWER_BODY if "ankle" in name],
+    }
+    actuators = {}
+    for group, names in groups.items():
+        names = [name for name in names if name in joint_names]
+        actuators[group] = T2DelayedPDActuatorCfg(
+            joint_names_expr=names,
+            stiffness={name: _STIFFNESS[name] for name in names},
+            damping={name: _DAMPING[name] for name in names},
+            effort_limit={name: T2_EFFORT_LIMITS[name] for name in names},
+            velocity_limit={name: T2_VELOCITY_LIMITS[name] for name in names},
+            knee_point_velocity={name: T2_KNEE_VELOCITIES[name] for name in names},
+            effort_limit_sim={name: 1.2 * T2_EFFORT_LIMITS[name] for name in names},
+            velocity_limit_sim={name: 5.0 * T2_VELOCITY_LIMITS[name] for name in names},
+            armature={name: T2_ARMATURE[name] for name in names},
+            friction=0.0,
+        )
+    return actuators
+
+
+def build_t2_actuators():
+    return _build_t2_actuators(T2_25DOF_JOINT_NAMES)
+
+
+def build_t2_unlocked_actuators():
+    return _build_t2_actuators(T2_31DOF_JOINT_NAMES)
+
+
+def _build_legacy_implicit_actuators(joint_names):
+    """Reproduce saved implicit-PD checkpoints from their versioned MJCF."""
+    import xml.etree.ElementTree as ET
+
     from isaaclab.actuators import ImplicitActuatorCfg
 
+    joints = {joint.get("name"): joint for joint in ET.parse(T2_MODEL_PATH).findall(".//joint")}
+    armature = {name: float(joints[name].get("armature")) for name in joint_names}
     return {
         "joints": ImplicitActuatorCfg(
             joint_names_expr=joint_names,
-            stiffness={name: _STIFFNESS[name] for name in joint_names},
-            damping={name: _DAMPING[name] for name in joint_names},
-            effort_limit_sim={name: T2_EFFORT_LIMITS[name] for name in joint_names},
-            velocity_limit_sim=T2_VELOCITY_LIMIT,
-            armature={name: T2_ARMATURE[name] for name in joint_names},
+            stiffness={name: inertia * (10 * math.tau)**2 for name, inertia in armature.items()},
+            damping={name: 4 * inertia * 10 * math.tau for name, inertia in armature.items()},
+            effort_limit_sim={
+                name: max(abs(float(v)) for v in joints[name].get("actuatorfrcrange").split())
+                for name in joint_names
+            },
+            velocity_limit_sim=20.0,
+            armature=armature,
         )
     }
 
 
 def build_t2_implicit_actuators():
     """Keep the 25-joint drive path used by existing locked-wrist checkpoints."""
-    return _build_t2_actuators(T2_25DOF_JOINT_NAMES)
+    return _build_legacy_implicit_actuators(T2_25DOF_JOINT_NAMES)
 
 
 def build_t2_unlocked_implicit_actuators():
-    return _build_t2_actuators(T2_31DOF_JOINT_NAMES)
+    return _build_legacy_implicit_actuators(T2_31DOF_JOINT_NAMES)
 
 
 _LEFT_ARM = [
@@ -328,11 +414,11 @@ t2_sphere_locked = replace(
     waist_dof_names=["waist_pitch_joint", "waist_roll_joint", "waist_yaw_joint"],
     dof_pos_lower_limit_list=[T2_JOINT_LIMITS[name][0] for name in T2_25DOF_JOINT_NAMES],
     dof_pos_upper_limit_list=[T2_JOINT_LIMITS[name][1] for name in T2_25DOF_JOINT_NAMES],
-    dof_vel_limit_list=[T2_VELOCITY_LIMIT] * len(T2_25DOF_JOINT_NAMES),
+    dof_vel_limit_list=[T2_VELOCITY_LIMITS[name] for name in T2_25DOF_JOINT_NAMES],
     dof_effort_limit_list=[T2_EFFORT_LIMITS[name] for name in T2_25DOF_JOINT_NAMES],
     dof_armature_list=[T2_ARMATURE[name] for name in T2_25DOF_JOINT_NAMES],
     dof_joint_friction_list=[0.0] * len(T2_25DOF_JOINT_NAMES),
-    randomize_link_body_names=["trunk"],
+    randomize_link_body_names=T2_48BODY_NAMES,
     terminate_after_contacts_on=["trunk"],
     penalize_contacts_on=["trunk", "hip", "knee"],
     symmetry_joint_names=None,
@@ -345,7 +431,8 @@ t2_sphere_locked = replace(
         action_scale=1.0,
         action_scales_by_effort_limit_over_p_gain=False,
         control_mode="implicit_position_target",
-        implicit_actuator_builder="wbt_training.config_values.t2_config:build_t2_implicit_actuators",
+        # Holosoma's position-target hook also accepts explicit IsaacLab actuators.
+        implicit_actuator_builder="wbt_training.config_values.t2_config:build_t2_actuators",
     ),
     asset=replace(
         g1_29dof.asset,
@@ -357,6 +444,16 @@ t2_sphere_locked = replace(
         collapse_fixed_joints=False,
         replace_cylinder_with_capsule=False,
         enable_self_collisions=True,
+        link_physics=PhysicsConfig(
+            physx=PhysXPhysicsConfig(linear_damping=0.0, angular_damping=0.0),
+            isaacsim=IsaacSimPhysicsConfig(
+                static_friction=1.0,
+                dynamic_friction=1.0,
+                restitution=0.0,
+                friction_combine_mode="multiply",
+                restitution_combine_mode="multiply",
+            ),
+        ),
     ),
     bridge=replace(g1_29dof.bridge, sdk_type="booster"),
 )
@@ -374,7 +471,7 @@ t2_sphere_unlocked = replace(
     right_arm_dof_names=_RIGHT_ARM + T2_WRIST_JOINT_NAMES[3:],
     dof_pos_lower_limit_list=[T2_JOINT_LIMITS[name][0] for name in T2_31DOF_JOINT_NAMES],
     dof_pos_upper_limit_list=[T2_JOINT_LIMITS[name][1] for name in T2_31DOF_JOINT_NAMES],
-    dof_vel_limit_list=[T2_VELOCITY_LIMIT] * 31,
+    dof_vel_limit_list=[T2_VELOCITY_LIMITS[name] for name in T2_31DOF_JOINT_NAMES],
     dof_effort_limit_list=[T2_EFFORT_LIMITS[name] for name in T2_31DOF_JOINT_NAMES],
     dof_armature_list=[T2_ARMATURE[name] for name in T2_31DOF_JOINT_NAMES],
     dof_joint_friction_list=[0.0] * 31,
@@ -386,7 +483,7 @@ t2_sphere_unlocked = replace(
         t2_sphere_locked.control,
         stiffness=_STIFFNESS,
         damping=_DAMPING,
-        implicit_actuator_builder="wbt_training.config_values.t2_config:build_t2_unlocked_implicit_actuators",
+        implicit_actuator_builder="wbt_training.config_values.t2_config:build_t2_unlocked_actuators",
     ),
     asset=replace(
         t2_sphere_locked.asset,

@@ -307,6 +307,17 @@ def test_t2_preserves_default_php_training_recipe():
     ):
         assert asdict(t2.algo) == asdict(g1.algo)
         assert asdict(t2.curriculum) == asdict(g1.curriculum)
+        # T2 adds only Booster's mass/inertia scaling to PHP's randomization.
+        setup_terms = dict(t2.randomization.setup_terms)
+        mass = setup_terms.pop("randomize_mass_startup")
+        assert mass.func == "holosoma.managers.randomization.terms.locomotion:randomize_mass_startup"
+        assert mass.params == {
+            "link_mass_range": [0.95, 1.05],
+            "enable_base_mass": False,
+            "recompute_inertia": True,
+        }
+        assert t2.robot.randomize_link_body_names == t2.robot.body_names
+        assert replace(t2.randomization, setup_terms=setup_terms) == g1.randomization
         assert asdict(replace(t2.training, name=g1.training.name)) == asdict(g1.training)
         g1_motion = g1.command.setup_terms["motion_command"].params["motion_config"]
         t2_motion = t2.command.setup_terms["motion_command"].params["motion_config"]

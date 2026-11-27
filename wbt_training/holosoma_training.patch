@@ -1,3 +1,96 @@
+diff --git a/src/holosoma/holosoma/agents/distillation/distillation.py b/src/holosoma/holosoma/agents/distillation/distillation.py
+index 5bf2a71..effaac7 100644
+--- a/src/holosoma/holosoma/agents/distillation/distillation.py
++++ b/src/holosoma/holosoma/agents/distillation/distillation.py
+@@ -86,7 +86,11 @@ class Distillation(BaseAlgo):
+             raise ValueError("empirical_normalization is not supported by Distillation.")
+
+         self.log_dir = str(log_dir)
+-        self.writer = TensorboardSummaryWriter(log_dir=self.log_dir, flush_secs=10)
++        self.writer = (
++            TensorboardSummaryWriter(log_dir=os.getenv("TENSORBOARD_LOG_DIR", self.log_dir), flush_secs=10)
++            if self.is_main_process
++            else None
++        )
+         self.logging_helper = LoggingHelper(
+             self.writer,
+             self.log_dir,
+diff --git a/src/holosoma/holosoma/agents/distillation_ppo/distillation_ppo.py b/src/holosoma/holosoma/agents/distillation_ppo/distillation_ppo.py
+index 0982728..8138d5c 100644
+--- a/src/holosoma/holosoma/agents/distillation_ppo/distillation_ppo.py
++++ b/src/holosoma/holosoma/agents/distillation_ppo/distillation_ppo.py
+@@ -120,7 +120,11 @@ class DistillationPPO(BaseAlgo):
+         # synchronizing curriculum state before every rollout.
+
+         self.log_dir = str(log_dir)
+-        self.writer = TensorboardSummaryWriter(log_dir=self.log_dir, flush_secs=10)
++        self.writer = (
++            TensorboardSummaryWriter(log_dir=os.getenv("TENSORBOARD_LOG_DIR", self.log_dir), flush_secs=10)
++            if self.is_main_process
++            else None
++        )
+         self.logging_helper = LoggingHelper(
+             self.writer,
+             self.log_dir,
+diff --git a/src/holosoma/holosoma/agents/modules/logging_utils.py b/src/holosoma/holosoma/agents/modules/logging_utils.py
+index b4d5ced..a8e7d87 100644
+--- a/src/holosoma/holosoma/agents/modules/logging_utils.py
++++ b/src/holosoma/holosoma/agents/modules/logging_utils.py
+@@ -43,7 +43,7 @@ class TrainLogDict(TypedDict):
+ class LoggingHelper:
+     def __init__(
+         self,
+-        writer: SummaryWriter,
++        writer: SummaryWriter | None,
+         log_dir: str | pathlib.Path,
+         num_envs: int,
+         num_steps_per_env: int,
+@@ -58,8 +58,8 @@ class LoggingHelper:
+
+         Parameters
+         ----------
+-        writer : SummaryWriter
+-            TensorBoard writer for logging metrics
++        writer : SummaryWriter | None
++            TensorBoard writer for logging metrics; None on non-main processes.
+         log_dir : str
+             Directory to store logs
+         num_envs : int
+@@ -79,7 +79,7 @@ class LoggingHelper:
+         num_gpus : int, optional
+             Number of GPUs to use.
+         """
+-        self.writer: SummaryWriter = writer
++        self.writer = writer
+         self.log_dir: str = str(log_dir)
+         self.device: str = device
+         self.tot_timesteps: int = 0
+@@ -303,7 +303,7 @@ class LoggingHelper:
+         ep_scalars_to_log : dict[str, float]
+             Dictionary containing episode metrics to log.
+         """
+-        if not self.is_main_process:
++        if not self.is_main_process or self.writer is None:
+             return
+         # Log loss metrics
+         scalars_to_log: dict[str, float] = {}
+diff --git a/src/holosoma/holosoma/agents/ppo/ppo.py b/src/holosoma/holosoma/agents/ppo/ppo.py
+index ee7b5a9..329ca16 100644
+--- a/src/holosoma/holosoma/agents/ppo/ppo.py
++++ b/src/holosoma/holosoma/agents/ppo/ppo.py
+@@ -181,7 +181,11 @@ class PPO(BaseAlgo):
+     def __init__(self, env: BaseTask, config: PPOConfig, log_dir, device="cpu", multi_gpu_cfg: dict | None = None):
+         super().__init__(env, config, device, multi_gpu_cfg)
+         self.log_dir = log_dir
+-        self.writer = TensorboardSummaryWriter(log_dir=self.log_dir, flush_secs=10)
++        self.writer = (
++            TensorboardSummaryWriter(log_dir=os.getenv("TENSORBOARD_LOG_DIR", self.log_dir), flush_secs=10)
++            if self.is_main_process
++            else None
++        )
+         self.logging_helper = LoggingHelper(
+             self.writer,
+             self.log_dir,
 diff --git a/src/holosoma/holosoma/envs/wbt/wbt_manager.py b/src/holosoma/holosoma/envs/wbt/wbt_manager.py
 index 2c34cf4..713f711 100644
 --- a/src/holosoma/holosoma/envs/wbt/wbt_manager.py
@@ -119,3 +212,20 @@ index 945ddcc..b9d4114 100644
 
      assert torch.equal(output[0], torch.full_like(frame[0], -1.0))
      assert all(torch.equal(term.depth_buffer[1, i], frame[1]) for i in range(term.buffer_len))
+diff --git a/src/holosoma/holosoma/managers/randomization/terms/locomotion.py b/src/holosoma/holosoma/managers/randomization/terms/locomotion.py
+index 3b9384c..e85caac 100644
+--- a/src/holosoma/holosoma/managers/randomization/terms/locomotion.py
++++ b/src/holosoma/holosoma/managers/randomization/terms/locomotion.py
+@@ -140,11 +140,8 @@ class PushRandomizerState(RandomizationTermBase):
+     def _resample_intervals(self, env_ids: torch.Tensor, sampler: TermSampler) -> None:
+         if self.push_interval_s is None:
+             return
+-        low, high = self.push_interval_range
+-        low_i = max(1, int(low))
+-        high_i = max(low_i + 1, int(high))
+         # Keyed via the bound sampler. Drawn on the env device, one value per env -> [n_env].
+-        samples = sampler.draw([float(low_i), float(high_i)], env_ids=env_ids, device=self.env.device)
++        samples = sampler.draw(self.push_interval_range, env_ids=env_ids, device=self.env.device)
+         self.push_interval_s[env_ids] = samples
+
+     def _set_max_push_tensor(self, values: Sequence[float]) -> None:

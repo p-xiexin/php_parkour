@@ -1,7 +1,7 @@
 #!/bin/bash
 # Execute to bootstrap PHP; source to load the shared launcher helpers.
-# ENV_NAME defaults to php. CONDA_ROOT, HSSIM_PYTHON and HOLOSOMA_LOCAL_DIR
-# may point at an existing installation.
+# Use an active venv or ENV_NAME (default php). PHP_ENV_SCRIPT may supply
+# machine-specific setup; HSSIM_PYTHON selects the training interpreter.
 
 php_error() {
     echo "ERROR: $*" >&2
@@ -12,7 +12,7 @@ php_launcher_init() {
     PHP_TRAINING_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     PHP_REPO_ROOT="$(cd "$PHP_TRAINING_DIR/../.." && pwd)"
     CONDA_ROOT="${CONDA_ROOT:-$HOME/.holosoma_deps/miniconda3}"
-    HSSIM_PYTHON="${HSSIM_PYTHON:-$CONDA_ROOT/envs/${ENV_NAME:-php}/bin/python}"
+    HSSIM_PYTHON="${HSSIM_PYTHON:-${VIRTUAL_ENV:-$CONDA_ROOT/envs/${ENV_NAME:-php}}/bin/python}"
     LOGGER="${LOGGER:-wandb}"
     case "$LOGGER" in
         disabled) LOGGER_ARGS=(logger:disabled) ;;
@@ -72,16 +72,17 @@ PYTHON
 php_activate_sim() {
     export OMNI_KIT_ACCEPT_EULA=YES
     cd "$PHP_REPO_ROOT"
-    # shellcheck disable=SC1091
-    source "$PHP_REPO_ROOT/scripts/source_isaacsim_setup.sh"
+    if [[ -n "${PHP_ENV_SCRIPT:-}" ]]; then
+        source "$PHP_ENV_SCRIPT"
+    elif [[ -z "${VIRTUAL_ENV:-}" ]]; then
+        source "$PHP_REPO_ROOT/scripts/source_isaacsim_setup.sh"
+    fi
 }
 
 php_training_command() {
     php_positive_integer NGPUS "$NGPUS" || return 1
     if [[ "$NGPUS" -gt 1 ]]; then
-        local torchrun="$(dirname "$HSSIM_PYTHON")/torchrun"
-        [[ -x "$torchrun" ]] || { php_error "torchrun not found alongside $HSSIM_PYTHON"; return 1; }
-        TRAIN_COMMAND=("$torchrun" --standalone --nnodes=1 "--nproc_per_node=$NGPUS")
+        TRAIN_COMMAND=("$HSSIM_PYTHON" -m torch.distributed.run --standalone --nnodes=1 "--nproc_per_node=$NGPUS")
     else
         TRAIN_COMMAND=("$HSSIM_PYTHON")
     fi
