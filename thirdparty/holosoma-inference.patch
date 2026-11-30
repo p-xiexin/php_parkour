@@ -1,0 +1,27 @@
+diff --git a/src/holosoma_inference/holosoma_inference/policies/depth_distillation.py b/src/holosoma_inference/holosoma_inference/policies/depth_distillation.py
+index 9d5c082..1d5f1f2 100644
+--- a/src/holosoma_inference/holosoma_inference/policies/depth_distillation.py
++++ b/src/holosoma_inference/holosoma_inference/policies/depth_distillation.py
+@@ -221,9 +221,12 @@ class DepthDistillationPolicy(LocomotionPolicy):
+ 
+         self._resolve_control_gains()
+ 
++    def _create_onnx_session(self, model_path: str):
++        return onnxruntime.InferenceSession(model_path, providers=["CPUExecutionProvider"])
++
+     def _load_depth_backbone(self, model_path: str):
+         """Load the depth backbone and infer its input geometry and latent size."""
+-        self.depth_backbone_session = onnxruntime.InferenceSession(model_path, providers=["CPUExecutionProvider"])
++        self.depth_backbone_session = self._create_onnx_session(model_path)
+         inputs = self.depth_backbone_session.get_inputs()
+         outputs = self.depth_backbone_session.get_outputs()
+         self.depth_backbone_input_name = inputs[0].name
+@@ -255,7 +258,7 @@ class DepthDistillationPolicy(LocomotionPolicy):
+ 
+     def _load_student_model(self, model_path: str):
+         """Load the student model and read gains, joint order and action scale from metadata."""
+-        self.onnx_policy_session = onnxruntime.InferenceSession(model_path, providers=["CPUExecutionProvider"])
++        self.onnx_policy_session = self._create_onnx_session(model_path)
+         self.onnx_input_names = [i.name for i in self.onnx_policy_session.get_inputs()]
+         self.onnx_output_names = [o.name for o in self.onnx_policy_session.get_outputs()]
+ 

@@ -1,0 +1,30 @@
+diff --git a/booster_deploy/controllers/controller_cfg.py b/booster_deploy/controllers/controller_cfg.py
+index 888bb9c..4beca13 100644
+--- a/booster_deploy/controllers/controller_cfg.py
++++ b/booster_deploy/controllers/controller_cfg.py
+@@ -14,6 +14,7 @@ class PrepareStateCfg:
+ 
+ @configclass
+ class MujocoControllerCfg:
++    model_factory: Optional[Callable] = None
+     init_pos: List[float] = [0.0, 0.0, 0.6]
+     init_quat: List[float] = [1.0, 0.0, 0.0, 0.0]
+     decimation: int = 10
+diff --git a/booster_deploy/controllers/mujoco_controller.py b/booster_deploy/controllers/mujoco_controller.py
+index b71d4e6..219dffe 100644
+--- a/booster_deploy/controllers/mujoco_controller.py
++++ b/booster_deploy/controllers/mujoco_controller.py
+@@ -16,8 +16,11 @@ class MujocoController(BaseController):
+         super().__init__(cfg)
+         self._paused = False
+ 
+-        mjcf_path = self._expand_assets_placeholder(self.robot.cfg.mjcf_path)
+-        self.mj_model = mujoco.MjModel.from_xml_path(mjcf_path)
++        if cfg.mujoco.model_factory is None:
++            mjcf_path = self._expand_assets_placeholder(self.robot.cfg.mjcf_path)
++            self.mj_model = mujoco.MjModel.from_xml_path(mjcf_path)
++        else:
++            self.mj_model = cfg.mujoco.model_factory()
+         self.mj_model.opt.timestep = self.cfg.mujoco.physics_dt
+         self.decimation = self.cfg.mujoco.decimation
+         self.mj_data = mujoco.MjData(self.mj_model)

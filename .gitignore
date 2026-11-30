@@ -42,3 +42,6 @@ motions/
 AGENTS.md
 # Machine-specific environment configuration
 /.local/
+
+# Small default simulation course shipped with deployment.
+!deploy/sim/assets/php_official_course.npy

@@ -1,0 +1,1 @@
+"""Robot and checkpoint contracts."""

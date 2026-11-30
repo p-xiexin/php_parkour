@@ -1,3 +1,6 @@
 [submodule "thirdparty/holosoma"]
 	path = thirdparty/holosoma
 	url = https://github.com/amazon-far/holosoma.git
+[submodule "thirdparty/booster_deploy"]
+	path = thirdparty/booster_deploy
+	url = https://github.com/BoosterRobotics/booster_deploy.git

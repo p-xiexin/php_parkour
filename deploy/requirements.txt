@@ -1,0 +1,15 @@
+booster_robotics_sdk_python==1.6.5
+pybind11==3.1.0
+mujoco==3.3.7
+onnx
+onnxruntime
+numpy
+torch
+scipy
+evdev
+pyzmq
+fast-simplification==0.2.0
+
+rich
+loguru
+PyYAML

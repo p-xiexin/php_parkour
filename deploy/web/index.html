@@ -1,0 +1,13 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>T2 · 调试台</title><link rel="stylesheet" href="/style.css"><script type="importmap">{"imports":{"three":"/vendor/three.module.js"}}</script></head><body>
+<header><div class="brand">T2 <span>机器人观测台</span></div><span class="badge" id="connection">连接中</span><span class="badge" id="source">—</span><div class="spacer"></div></header>
+<div class="status-line" id="metrics" title="实际接收频率 / 数据帧龄"></div>
+<div class="sim-controls" id="sim-controls" hidden>
+<span id="harness-state">吊架状态等待中</span>
+<button data-action="raise">升高 5 cm</button><button data-action="lower">降低 5 cm</button>
+<button data-action="reset">重置仿真</button><span id="sim-result" role="status"></span>
+</div>
+<main>
+<section class="card scene"><div class="title">机器人姿态 <span id="anchor-note" hidden>固定展示锚点 · 无定位</span><div class="spacer"></div><label><input id="follow" type="checkbox" checked>后方跟随</label><button id="reset">复位视角</button></div><div id="scene" title="拖动旋转 · 滚轮缩放 · 右键平移"></div></section>
+<section class="card depth"><div class="title">深度图 <span>58 × 87</span></div><canvas title="Camera bridge 输出，无人为延迟；不代表策略已消费" id="depth" width="87" height="58"></canvas><div class="depth-legend"><span>近 0.3 m</span><div></div><span>远 3.0 m</span></div><div id="pixel" class="muted"></div></section>
+</main>
+<script type="module" src="/app.js"></script></body></html>

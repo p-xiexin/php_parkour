@@ -1,0 +1,9 @@
+# Paths are relative to the repository root. CLI arguments override this file.
+# Set bundle here or pass --bundle. PD gains always come from student.onnx.
+bundle: null
+log_file: .local/inference.log
+depth_endpoint: ipc:///tmp/php-t2-depth.sock
+ps5_device: null
+# null = loopback simulation; hardware requires an explicit local DDS interface IP.
+robot_ip: null
+domain_id: 0
