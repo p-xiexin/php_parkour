@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import random
 import sys
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from supermimic_refactor import train
 from supermimic_refactor import trainer as training
 from supermimic_refactor.imagination.learner import PolicyLearner
 from supermimic_refactor.imagination.rollout import ImaginedTrace, _imagined_reference_goals, reference_goal
+from supermimic_refactor.optimizer import Muon
 from supermimic_refactor.policy.loss import lambda_value_targets
 from supermimic_refactor.replay import Replay, Transition
 from supermimic_refactor.utils.logging import MetricLogger
@@ -439,37 +441,51 @@ def test_policy_batch_fills_only_complete_reference_windows():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Graph requires CUDA")
-def test_policy_cuda_graph_matches_eager():
+@pytest.mark.parametrize("warm_start", [False, True], ids=["cold", "restored"])
+def test_policy_cuda_graph_matches_eager(warm_start):
     torch.manual_seed(40)
-    batch = {"state": torch.tensor([[1., 2.], [2., 4.]], device="cuda"), "reference": {}}
+    state = torch.tensor([[.1, .2], [.2, .4]], device="cuda")
+
+    def make_batch(step):
+        return {"state": state + step * .1, "reference": {
+            "joint_pos": torch.stack((state, -.5 * state)) + step * .2,
+            "joint_vel": torch.stack((-state, state)) - step * .15,
+        }}
 
     def build(cuda_graph):
         cfg = SimpleNamespace(gamma=.99, lam=.95, microbatch=2, critic_epochs=2,
                               critic_minibatches=2, cuda_graph=cuda_graph)
         actor, world, critic = nn.Linear(2, 2).cuda(), nn.Linear(2, 2).cuda(), nn.Linear(2, 1).cuda()
-        optimizers = tuple(torch.optim.Adam(module.parameters(), lr=.01, fused=True, capturable=True)
-                           for module in (actor, critic))
+        optimizers = tuple([
+            torch.optim.Adam([module.bias], lr=torch.tensor(.01, device=state.device), fused=True, capturable=True),
+            Muon([module.weight], lr=.01),
+        ] for module in (actor, critic))
 
         def rollout(chunk):
             s = chunk["state"]
-            action = actor(s)
+            action = actor(s + chunk["reference"]["joint_pos"][0])
             successor = world(s + action) + torch.rand_like(s) * .01
             return ImaginedTrace(torch.stack((s, successor)), action[None], torch.stack((s, successor)))
 
-        def feedback(trace, _):
-            reward = trace.states[1:].square().mean(-1)
+        def feedback(trace, chunk):
+            reward = -(trace.states[1:] - chunk["reference"]["joint_vel"][:1]).square().mean(-1)
             return reward, torch.zeros_like(reward)
 
         learner = PolicyLearner(cfg, rollout=rollout, feedback=feedback, critic=critic, actor=actor, world=world,
-                                optimizers=([optimizers[0]], [optimizers[1]]), max_step_reward=4.)
-        return learner, (actor, world, critic), optimizers
+                                optimizers=optimizers, max_step_reward=4.)
+        return learner, (actor, world, critic), [opt for group in optimizers for opt in group]
 
     eager, source_modules, source_opts = build(cuda_graph=False)
     graph, captured_modules, captured_opts = build(cuda_graph=True)
+    if warm_start:
+        eager(make_batch(-1))
     for source, destination in zip(source_modules, captured_modules, strict=True):
         destination.load_state_dict(source.state_dict())
+    for source, destination in zip(source_opts, captured_opts, strict=True):
+        destination.load_state_dict(deepcopy(source.state_dict()))
+
     for step in range(3):
-        batch["state"].add_(step * .1)
+        batch = make_batch(step)
         rng = torch.cuda.get_rng_state()
         expected = eager(batch)
         after_eager = torch.cuda.get_rng_state()
@@ -479,6 +495,8 @@ def test_policy_cuda_graph_matches_eager():
         torch.testing.assert_close(torch.cuda.get_rng_state(), after_eager)
         for source, destination in zip(source_modules, captured_modules, strict=True):
             torch.testing.assert_close(destination.state_dict(), source.state_dict())
+            for source_param, captured_param in zip(source.parameters(), destination.parameters(), strict=True):
+                torch.testing.assert_close(captured_param.grad, source_param.grad)
         for source, destination in zip(source_opts, captured_opts, strict=True):
             torch.testing.assert_close(destination.state_dict(), source.state_dict())
 

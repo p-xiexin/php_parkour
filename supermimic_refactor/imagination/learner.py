@@ -6,9 +6,9 @@ from functools import partial
 
 import torch
 from torch import nn
-from wbt_training.supermimic.utils.cuda_graph import CapturedUpdate
 
 from ..policy.loss import critic_loss, imagined_actor_loss, lambda_value_targets
+from ..utils.cuda_graph import CapturedUpdate
 
 
 @contextmanager
