@@ -45,17 +45,7 @@
 | 归一化物理上下文 | `xi_norm` | `normalize_context(...)` 的结果 |
 | 2×15×23 局部高程图 | `h_terrain` | 世界模型输入中的 `terrain`，相对高度和有效性两通道 |
 | 32 维高程图编码 | `z_terrain` | 世界模型 `terrain_encoder` 的输出 |
-| 58×87 归一化相机深度 | `d_norm` | 指令策略输入中的 `depth` |
-| 后继归一化深度 | `d_next_norm` | 下一采集槽中的实际带噪延迟图像 |
-| 缓存深度码值 | `d_u8` | 每图按最小值和跨度仿射量化的 uint8；采样还原 FP32 |
-| 32 维深度编码 | `z_depth` | PHP CNN 后接无仿射 LayerNorm 与 Tanh，范围 [-1,1]；不与高程编码共享权重 |
-| 策略使用的视觉特征 | `z_depth_clip` | 将真实／预测视觉特征裁至 [-1,1] 后输入指令特征网络；不改变 WM 递推值 |
-| 预测／目标视觉特征 | `z_depth_hat`、`z_depth_tgt` | 自回归预测／当前编码器对真实图像的停止梯度编码 |
-| 归一化视觉特征／增量 | `z_depth_norm`、`dz_depth_norm` | EMA 均值和尺度归一化；输出增量按真实编码差的 RMS 还原 |
-| 本体与视觉融合特征 | `h_cmd` | 256 维有界特征；末层为无仿射 LayerNorm 与 Tanh，之后拼接原始三维速度指令 |
-| 32 维参考／指令目标编码 | `z_ref`、`z_cmd` | 两个目标编码器的输出 |
-| 对齐目标潜变量 | `z_tgt` | 当前参考编码器输出，停止梯度 |
-| 期望速度指令 | `c_cmd` | 动作产生前给定的航向系线速度 `vx, vy` 和世界 Z 轴角速度 |
+| 32 维参考目标编码 | `z_ref` | 参考编码器输出 |
 | 单帧本体观测／本体历史 | `o`、`h_prop` | 93 维观测／10×93 维历史 |
 | 高程扫描观测 | `h_scan` | 观测中的高度扫描张量 |
 | 网络输入、归一化状态编码 | `z`、`z_s_norm` | `features`、`canonical(...)` 的结果 |
@@ -137,9 +127,6 @@ heading 坐标 `h` 只保留机器人朝向，不包含俯仰和侧倾。
 | 策略优化目标 | `J_pi` | `total`，想象目标内 |
 | 策略／价值／世界模型损失 | `loss_pi`、`loss_v`、`loss_wm` | `loss`、`value_loss` |
 | 状态回归损失 | `loss_s` | 状态目标的归一化均方误差；当前无终止 BCE |
-| 视觉预测损失 | `loss_z` | 目标方差归一化 latent MSE，仅更新模型侧参数 |
-| 真实状态潜变量对齐损失 | `loss_align` | 有效真实状态上 `z_cmd` 与停止梯度 `z_ref` 的 MSE；更新 CNN 和指令编码器，权重 0.1 |
-| 参考对齐有效掩码 | `alignment_valid` | 指令来自参考速度，且起点跟踪误差在阈值内 |
 | 折扣、lambda 系数 | `gamma`、`lam` | 保持现有名称 |
 | 学习率 | `lr`、`lr_pi`、`lr_v` | `learning_rate`、`actor_lr`、`critic_lr` 的局部量 |
 | 探索标准差 | `sigma_a` | `exploration_std` 的局部量 |
@@ -162,8 +149,6 @@ heading 坐标 `h` 只保留机器人朝向，不包含俯仰和侧倾。
 | 世界模型／策略批量大小 | `B_wm`、`B_pi` |
 | 想象长度，当前默认 32 | `H_pi` |
 | 世界模型监督长度，当前默认 8 | `H_wm` |
-| 视觉窗口批量／长度 | `B_vis`、`H_vis` |
-| 真实状态对齐批量 | Command 批次中 `alignment_valid` 的行数 |
 | 当前序列长度 | `T` |
 | 关节数／身体数 | `n_q`、`n_body` |
 | 状态／动作／地形／上下文维度 | `d_s`、`d_a`、`d_terrain`、`d_xi` |
@@ -180,27 +165,19 @@ heading 坐标 `h` 只保留机器人朝向，不包含俯仰和侧倾。
 单步张量通常是 `[B, D]`，回放窗口是 `[B, H_wm, D]`，想象展开通常是 `[H_pi, B, D]`。
 写入 Replay 的 `segment_start` 是 `[N]` 布尔张量，表示当前转移与该环境上一条转移之间有断点。
 
-视觉窗口从同一物理批次取出。`depth_rows` 指向同一片段内具有完整 `H_wm+1` 张有效实拍深度的批次行。想象使用 $z_{\rm depth}$ 递推。 [InstinctMJ Latent](https://github.com/project-instinct/InstinctMJ/blob/03563ee02665f327425106372264070315673748/src/instinct_mj/rl/supermimic/runner.py#L541)
-
-`depth_mean`、`depth_std`、`depth_delta_std` 是视觉统计 EMA，不是目标编码器参数。真实状态潜变量对齐保留 CNN 梯度；想象策略在视觉输入处停止梯度。`loss_z` 的起点与目标编码也停止梯度，不更新 CNN。视觉批量 256、窗口 8、权重 1、EMA 0.01 见 [旧实现说明](../wbt_training/supermimic/IMPLEMENTATION.md)；256 为本机预算，非上游 2048 的复现设置。
-`z_depth` 是有界图像编码，`z_depth_norm` 是模型内部按 EMA 标准化的量，`z_depth_clip` 是策略输入范围截断后的量，三者不混用。默认指令路径为 `[h_prop,z_depth_clip] → h_cmd`，再由 `[h_cmd,c_cmd] → z_cmd`；共享控制器仍读取 `[h_prop,z_cmd]`。新网络的条件融合与有界表示依据见 [旧实现说明](../wbt_training/supermimic/IMPLEMENTATION.md) 中 DeepMimic／SONIC 引文；末级指令注入为本实现设计。
 物理窗口的最后一步可以是终止转移，监督取自重置前的状态。
 
-`f` 是参考动作帧号，`t` 是序列内时间索引。想象始终使用起点的 `scene_id` 查询地形。对齐目标由当前参考编码器根据真实起点状态和对应参考帧计算。
-
-Mimic 使用 PHP 全身跟踪奖励与终止，片尾为 `truncated`。Command 对所有指令统一使用速度奖励及最低高度／倾角终止。指令 critic 的 `obs_v` 为 `[x, xi, z_terrain, c_cmd]`（136 维）。
-
-`c_cmd[t]` 在 rollout 前确定。Command 从具有有效起点深度的共享样本中组批。具备完整参考窗口的行可以使用参考 pelvis 速度，其余使用采样指令。Command 奖励将指令与 `s[t+1]` 中的实际速度比较，`alignment_valid` 只用于潜变量对齐。
+`f` 是参考动作帧号，`t` 是序列内时间索引。想象始终使用起点的 `scene_id` 查询地形。第 `t` 步的参考目标用于生成动作和给执行后的 `s[t+1]` 打分。
 
 ## 6. 按模块落地
 
 | 模块 | 命名重点 |
 | --- | --- |
-| `world_model/model.py` | 网络内部量使用 `z/z_terrain/state_dot/dz_depth_norm`；`integrate_state()` 只做运动学积分，不放入 loss 逻辑 |
+| `world_model/model.py` | 网络内部量使用 `z/z_terrain/state_dot`，`integrate_state()` 负责运动学积分 |
 | `world_model/loss.py` | 使用 `s_hat_seq/s_ref_seq/e_p/e_R/e_q/e_qd/loss_s`；可选有效掩码统一叫 `mask` |
-| `policy/loss.py` / `trainer.py` | 使用 `a/obs_pi/obs_v/r/prob_done/V/G`；区分 `loss_pi/loss_v/loss_align` |
-| `policy/model.py` | 区分 `h_prop/z_ref/z_cmd/z_depth`，控制器共享，编码器按目标更新 |
-| `imagination/reward.py` | 速度、姿态与支撑面几何量采用坐标后缀；奖励分项使用 `r_*` |
+| `policy/loss.py` / `trainer.py` | 使用 `a/obs_pi/obs_v/r/prob_done/V/G`，区分 `loss_pi/loss_v` |
+| `policy/model.py` | 控制器使用本体历史 `h_prop` 和参考目标编码 `z_ref` |
+| `imagination/reward.py` | 速度与姿态量采用坐标后缀，奖励分项使用 `r_*` |
 | Holosoma `MotionLoader` 查询 | 参考帧和序列使用 `ref/ref_seq`；采样索引使用 `frame/frames` |
 | `world_model/geometry.py` | 统一 `p/quat/R/q/qd` 及坐标后缀；网格用 `verts/faces/tri`，索引用 `ids` |
 | `replay.py` | 数据解包后使用短符号；回放对象、批次继续叫 `replay/batch`；局部容量与指针用 `cap/ptr` |

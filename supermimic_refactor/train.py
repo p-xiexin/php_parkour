@@ -9,7 +9,16 @@ from typing import TYPE_CHECKING
 
 import hydra
 import torch
+from holosoma.config_types.observation import ObsGroupCfg, ObsTermCfg
+from holosoma.config_values.logger import disabled
+from holosoma.utils.sim_utils import close_simulation_app, setup_simulation_environment
 from omegaconf import DictConfig, OmegaConf
+from wbt_training.config_values import experiment as presets
+from wbt_training.config_values.depth_distillation import wbt_distill_actor_obs
+from wbt_training.supermimic.env.data import build_reference_scene, prepare_reference_box_terrain
+from wbt_training.supermimic.env.environment import compact_context_config
+from wbt_training.utils.isaacsim_clock import use_php_isaacsim
+from wbt_training.utils.registry import RegistryResolver
 
 from .trainer import Trainer
 
@@ -19,15 +28,6 @@ if TYPE_CHECKING:
 
 def build_experiment(cfg: DictConfig) -> tuple[ExperimentConfig, torch.Tensor]:
     """Prepare the paired motion and terrain once, before starting the standard WBT host."""
-    from holosoma.config_types.observation import ObsGroupCfg, ObsTermCfg
-    from holosoma.config_values.logger import disabled
-    from wbt_training.config_values import experiment as presets
-    from wbt_training.config_values.depth_distillation import wbt_distill_actor_obs, wbt_distill_depth_obs
-    from wbt_training.supermimic.env.data import build_reference_scene, prepare_reference_box_terrain
-    from wbt_training.supermimic.env.environment import compact_context_config
-    from wbt_training.utils.isaacsim_clock import use_php_isaacsim
-    from wbt_training.utils.registry import RegistryResolver
-
     host = cfg.holosoma
     if not hasattr(presets, host.preset):
         raise ValueError(f"Unknown PHP experiment preset: {host.preset}")
@@ -37,7 +37,6 @@ def build_experiment(cfg: DictConfig) -> tuple[ExperimentConfig, torch.Tensor]:
         seed=int(cfg.train.seed), headless=bool(host.headless), registry_name=str(host.registry),
         preprocess_hook=None,
     )
-
     # 物理监督随 final_observations 一起在重置前取值。
     physics = ObsGroupCfg(concatenate=False, terms={
         "state": ObsTermCfg(func="supermimic_refactor.trainer:physical_state"),
@@ -48,10 +47,7 @@ def build_experiment(cfg: DictConfig) -> tuple[ExperimentConfig, torch.Tensor]:
     proprio = replace(wbt_distill_actor_obs, enable_noise=False, terms={
         name: wbt_distill_actor_obs.terms[name] for name in proprio_terms
     })
-    # 训练只消费这两组观测和可选的 Command 深度。
     groups = {"supermimic": physics, "supermimic_proprio": proprio}
-    if host.depth_camera:
-        groups["depth_camera"] = wbt_distill_depth_obs
     experiment = use_php_isaacsim(replace(
         experiment, training=training, observation=replace(experiment.observation, groups=groups),
         logger=replace(disabled, base_dir=str(Path(cfg.output) / "holosoma")),
@@ -68,8 +64,6 @@ def main(cfg: DictConfig) -> None:
     app = None
     try:
         experiment, frame_scene_ids = build_experiment(cfg)
-        from holosoma.utils.sim_utils import close_simulation_app, setup_simulation_environment
-
         env, _, app = setup_simulation_environment(experiment)
         trainer = Trainer(cfg, env)
         with trainer.logger.wandb_upload(cfg.log.wandb):

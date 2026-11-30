@@ -11,7 +11,12 @@ from typing import Any
 from wbt_training.supermimic.utils.metric_names import _GPU_SCALARS, _SCALARS
 from wbt_training.supermimic.utils.rng import restore_rng, rng_state
 
-_DASHBOARD_KEYS = tuple(_SCALARS.values()) + _GPU_SCALARS
+_DASHBOARD_PREFIXES = (
+    "Train/", "Episode/", "Env/", "Perf/", "WorldModel/root_", "WorldModel/joint_",
+    "WorldModel/reference_", "Loss/reference_actor_", "Loss/reference_critic_",
+)
+_DASHBOARD_KEYS = tuple(alias for name, alias in _SCALARS.items()
+                        if name == "WorldModel/loss" or name.startswith(_DASHBOARD_PREFIXES)) + _GPU_SCALARS
 _PPO_ALIASES = tuple(name for name in _SCALARS
                      if name.startswith(("Episode/", "Env/", "Perf/")) or name == "Train/mean_episode_length")
 

@@ -21,11 +21,3 @@ def load_checkpoint(path: str | Path, *, map_location: str | torch.device = "cpu
     if not isinstance(state, dict):
         raise TypeError("training checkpoint must contain a dictionary")
     return state
-
-
-def save_command_policy(path: str | Path, policy: torch.nn.Module, *, iteration: int,
-                        metadata: dict[str, Any] | None = None) -> None:
-    save_checkpoint(path, {
-        "format": "php-supermimic-command-v2", "iteration": int(iteration),
-        "policy": policy.state_dict(), "metadata": {} if metadata is None else metadata,
-    })

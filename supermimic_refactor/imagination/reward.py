@@ -10,13 +10,9 @@ from torch import nn
 from .. import NUM_JOINTS
 from ..world_model.geometry import (
     ForwardKinematics,
-    HeightMap,
     align_reference,
-    planar_velocity,
-    quat_apply,
     quat_error_magnitude,
     quat_rotate_inverse,
-    yaw_quat,
 )
 
 if TYPE_CHECKING:
@@ -128,110 +124,6 @@ class ReferenceTermination(nn.Module):
         return e_track, prob_done, terminated
 
 
-class CommandReward(nn.Module):
-    """用执行后的机器人状态计算速度跟踪奖励和跌倒终止。"""
-
-    def __init__(self, config: Mapping[str, float], *, dt: float, joint_limits: torch.Tensor,
-                 default_joint_pos: torch.Tensor, upper_body_indices: torch.Tensor,
-                 torso_index: int, foot_indices: torch.Tensor,
-                 min_height: float = .25, max_tilt: float = 1.5) -> None:
-        super().__init__()
-        self.config = {name: float(value) for name, value in config.items()}
-        self.dt, self.torso_index = float(dt), torso_index
-        self.min_height, self.max_tilt = float(min_height), float(max_tilt)
-        self.register_buffer("joint_limits", joint_limits)
-        self.register_buffer("default_joint_pos", default_joint_pos)
-        self.register_buffer("upper_body_indices", upper_body_indices.long())
-        self.register_buffer("foot_indices", foot_indices.long())
-        self.max_step_reward = self.dt * (self.config["tracking_linear"] + self.config["tracking_yaw"])
-
-    def forward(
-        self,
-        state: torch.Tensor,
-        action: torch.Tensor,
-        previous_action: torch.Tensor,
-        command: torch.Tensor,
-        ground_height: torch.Tensor,
-        body_states: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Compare the given command with the velocity in the post-step state."""
-        cfg = self.config
-        p_w, quat_wb, v_w, omega_w = body_states
-        quat_wh = yaw_quat(state[:, 3:7])
-        velocity = planar_velocity(state[:, 7:10], state[:, 10:13], quat_wh)
-        e_velocity = velocity - command
-        omega_h = quat_rotate_inverse(quat_wh, omega_w[:, self.torso_index])
-        up = torch.zeros_like(omega_h)
-        up[:, 2] = 1.
-        torso_up_h = quat_rotate_inverse(
-            quat_wh, quat_apply(quat_wb[:, self.torso_index], up)
-        )
-
-        # 计算速度跟踪和姿态/动作正则项。
-        q = state[:, 13:13 + NUM_JOINTS]
-        q_mid = self.joint_limits.mean(-1)
-        q_half = .475 * (self.joint_limits[:, 1] - self.joint_limits[:, 0])
-        stand = ((command[:, :2].square().sum(-1) < cfg["standing_linear_threshold"]**2)
-                 & (command[:, 2].abs() < cfg["standing_yaw_threshold"])).to(state.dtype)
-        e_q_sq = (q - self.default_joint_pos).square()
-        e_pose = (cfg["standing_pose"] * stand * e_q_sq.sum(-1)
-                  + cfg["moving_upper_pose"] * (1 - stand)
-                  * e_q_sq[:, self.upper_body_indices].sum(-1))
-        h_foot = p_w[:, self.foot_indices, 2] - ground_height[:, None]
-        near_ground = torch.sigmoid((cfg["contact_height"] - h_foot) / cfg["contact_width"])
-
-        terms = {
-            "tracking_linear": torch.exp(-e_velocity[:, :2].square().sum(-1)
-                                         / cfg["tracking_linear_variance"]),
-            "tracking_yaw": torch.exp(-e_velocity[:, 2].square()
-                                      / cfg["tracking_yaw_variance"]),
-            "action_rate": (action - previous_action).square().sum(-1),
-            "joint_limits": ((q_mid - q_half - q).clamp_min(0.)
-                             + (q - q_mid - q_half).clamp_min(0.)).sum(-1),
-            "torso_rate": omega_h[:, :2].square().sum(-1),
-            "upright": torso_up_h[:, :2].square().sum(-1),
-            "pose": e_pose,
-            "standing_joint_velocity": stand * state[:, 13 + NUM_JOINTS:].square().sum(-1),
-            "foot_slip": (near_ground * v_w[:, self.foot_indices, :2].square().sum(-1)).sum(-1),
-        }
-        r = self.dt * (
-            cfg["tracking_linear"] * terms["tracking_linear"]
-            + cfg["tracking_yaw"] * terms["tracking_yaw"]
-            - cfg["action_rate"] * terms["action_rate"]
-            - cfg["joint_limits"] * terms["joint_limits"]
-            - cfg["torso_rate"] * terms["torso_rate"]
-            - cfg["upright"] * terms["upright"]
-            - terms["pose"]
-            - cfg["standing_joint_velocity"] * terms["standing_joint_velocity"]
-            - cfg["foot_slip"] * terms["foot_slip"]
-        )
-        return r, {name: value.detach() for name, value in terms.items()}
-
-    def termination(
-        self,
-        state: torch.Tensor,
-        ground_height: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        up = torch.zeros_like(state[:, :3])
-        up[:, 2] = 1.
-        root_up_w = quat_apply(state[:, 3:7], up)
-        height = state[:, 2] - ground_height
-        tilt = 1 - root_up_w[:, 2]
-        e_done = torch.maximum((self.min_height - height) / self.min_height,
-                               (tilt - self.max_tilt) / self.max_tilt)
-        prob_done = torch.sigmoid(e_done / .05)
-        terminated = (height < self.min_height) | (tilt > self.max_tilt)
-        return prob_done, terminated
-
-
-def support_height(state: torch.Tensor, terrain: torch.Tensor,
-                   env_origins: torch.Tensor) -> torch.Tensor:
-    """由局部高程图取最低可见支撑面，避免前方箱顶抬高跌倒基准。"""
-    h_rel = terrain[:, 0].masked_fill(terrain[:, 1] == 0, float("inf")).flatten(1).amin(-1)
-    return state[:, 2] + torch.where(torch.isfinite(h_rel), h_rel,
-                                    -state[:, 2] + env_origins[:, 2])
-
-
 @torch.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
 def reference_feedback(
     trace: ImaginedTrace,
@@ -260,30 +152,4 @@ def reference_feedback(
         reference, next_bodies, aligned,
     )
     _, probability, _ = termination(reference, next_bodies, aligned)
-    return rewards.reshape(horizon, batch_size), probability.reshape(horizon, batch_size)
-
-
-@torch.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False, "inplace_buffers": False})
-def command_feedback(
-    trace: ImaginedTrace,
-    batch: Mapping[str, torch.Tensor],
-    kinematics: ForwardKinematics,
-    height_map: HeightMap,
-    command_reward: CommandReward,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score each post-step state against the velocity target that produced its action."""
-    horizon, batch_size = trace.actions.shape[:2]
-    states_next = trace.states[1:]
-    s_next = states_next.flatten(0, 1)
-    com = batch["com_offsets"].expand(horizon, *batch["com_offsets"].shape)
-    bodies_next = kinematics(s_next, com.flatten(0, 1))
-    previous = torch.cat((batch["previous_action"][None], trace.actions[:-1]), 0).flatten(0, 1)
-    command = batch["command_seq"][:horizon].detach().flatten(0, 1)
-
-    # 在固定场景中查询下一状态处的局部支撑高度，供奖励与跌倒判定共用。
-    origins = batch["env_origin"]
-    terrain = height_map(states_next, origins, batch["scene_id"])
-    ground = support_height(s_next, terrain.flatten(0, 1), origins.expand(horizon, -1, -1).flatten(0, 1))
-    rewards, _ = command_reward(s_next, trace.actions.flatten(0, 1), previous, command, ground, bodies_next)
-    probability, _ = command_reward.termination(s_next, ground)
     return rewards.reshape(horizon, batch_size), probability.reshape(horizon, batch_size)

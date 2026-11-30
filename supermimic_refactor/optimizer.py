@@ -35,7 +35,9 @@ class Muon(torch.optim.Optimizer):
                 if parameter.ndim != 2:
                     raise ValueError("Muon accepts only matrix parameters")
                 state = self.state[parameter]
-                momentum = state.setdefault("momentum_buffer", torch.zeros_like(parameter.grad))
+                if "momentum_buffer" not in state:
+                    state["momentum_buffer"] = torch.zeros_like(parameter.grad)
+                momentum = state["momentum_buffer"]
                 momentum.lerp_(parameter.grad, 1 - group["momentum"])
                 update = parameter.grad.lerp(momentum, group["momentum"]).bfloat16()
                 transposed = parameter.shape[0] > parameter.shape[1]
@@ -71,24 +73,15 @@ def _optimizers(parameters: Iterable[nn.Parameter], muon: Iterable[nn.Parameter]
 
 
 def world_optimizers(model: WorldModel, *, lr: float = 2e-4) -> list[torch.optim.Optimizer]:
-    muon = [model.dynamics[3].weight, model.dynamics[6].weight,
-            model.depth_dynamics[3].weight]
+    muon = [model.dynamics[3].weight, model.dynamics[6].weight]
     return _optimizers(model.parameters(), muon, lr=lr, betas=(.9, .999),
                        device=next(model.parameters()).device)
 
 
-def policy_optimizers(actor: Policy, branch: int, *, lr: float = 2e-4) -> list[torch.optim.Optimizer]:
-    if branch == 0:
-        modules = (actor.reference_encoder, actor.controller)
-        muon = [actor.reference_encoder[3].weight, actor.controller[3].weight,
-                actor.controller[6].weight]
-    elif branch == 1:
-        modules = (actor.depth_encoder, actor.command_features, actor.command_head)
-        muon = [actor.command_features[3].weight]
-    else:
-        raise ValueError("policy branch must be 0 (reference) or 1 (command)")
-    parameters = (parameter for module in modules for parameter in module.parameters())
-    return _optimizers(parameters, muon, lr=lr, betas=(.9, .95),
+def policy_optimizers(actor: Policy, *, lr: float = 2e-4) -> list[torch.optim.Optimizer]:
+    muon = [actor.reference_encoder[3].weight, actor.controller[3].weight,
+            actor.controller[6].weight]
+    return _optimizers(actor.parameters(), muon, lr=lr, betas=(.9, .95),
                        device=next(actor.parameters()).device)
 
 

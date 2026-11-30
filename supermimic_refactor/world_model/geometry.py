@@ -52,13 +52,6 @@ def yaw_quat(quat: torch.Tensor) -> torch.Tensor:
     return result
 
 
-def planar_velocity(v_w: torch.Tensor, omega_w: torch.Tensor,
-                    quat_wh: torch.Tensor) -> torch.Tensor:
-    """Return horizontal velocity in the heading frame and world-z turn rate."""
-    v_h = quat_rotate_inverse(quat_wh, v_w)
-    return torch.cat((v_h[..., :2], omega_w[..., 2:3]), -1)
-
-
 def axis_angle_to_quat(axis_angle: torch.Tensor) -> torch.Tensor:
     """Convert an axis-angle vector to an xyzw quaternion."""
     angle = axis_angle.norm(dim=-1, keepdim=True)

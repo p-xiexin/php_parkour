@@ -1,0 +1,32 @@
+defaults:
+  - _self_
+
+teacher: ???
+output: ${hydra:runtime.cwd}/work/supermimic-student
+
+log:
+  wandb:
+    enabled: false
+    project: php-supermimic
+
+holosoma:
+  num_envs: null
+  headless: true
+
+# A null field retains the PHP finetune preset value.
+train:
+  resume: null
+  iterations: null
+  num_steps_per_env: null
+  num_mini_batches: null
+  num_learning_epochs: null
+  save_interval: null
+  distillation_warmup_steps: null
+  ppo_start_epoch: null
+  dagger_end_epoch: null
+
+hydra:
+  run:
+    dir: ${output}/hydra
+  job:
+    chdir: false

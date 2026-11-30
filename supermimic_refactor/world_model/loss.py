@@ -101,14 +101,6 @@ def _rotation_matrix(quat_xyzw: torch.Tensor) -> torch.Tensor:
     ), -1)
 
 
-def depth_prediction_loss(pred_seq: torch.Tensor, ref_seq: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute the latent MSE relative to the mean channel variance."""
-    ref_seq = ref_seq.detach()
-    variance = ref_seq.flatten(0, 1).var(0, unbiased=False).mean().clamp_min(1e-6)
-    loss = (pred_seq - ref_seq).square().mean() / variance
-    return loss, {"loss_depth": loss.detach()}
-
-
 @torch.no_grad()
 def world_model_rmse(pred: torch.Tensor, target: torch.Tensor) -> dict[str, torch.Tensor]:
     """Compute the previous run's per-channel physical RMSE on valid replay targets."""
@@ -131,4 +123,4 @@ def world_model_rmse(pred: torch.Tensor, target: torch.Tensor) -> dict[str, torc
     }
 
 
-__all__ = ["WorldModelLoss", "depth_prediction_loss", "world_model_rmse"]
+__all__ = ["WorldModelLoss", "world_model_rmse"]

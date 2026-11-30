@@ -8,13 +8,10 @@ holosoma:
   registry: file://${oc.env:HOME}/.cache/php-parkour/motions-locomotion
   num_envs: 4
   num_variants: 1
-  depth_camera: false
 
 world_model:
   batch_size: 4
   horizon: 1
-  depth:
-    batch_size: 0
 
 train:
   iterations: 2

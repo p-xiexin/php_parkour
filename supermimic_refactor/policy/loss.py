@@ -1,4 +1,4 @@
-"""Pure actor, critic and latent-alignment losses."""
+"""Pure actor and critic losses."""
 from __future__ import annotations
 
 import torch
@@ -51,28 +51,6 @@ def lambda_value_targets(
     return torch.stack(G_seq[::-1])
 
 
-def latent_alignment_loss(
-    pred_latent: torch.Tensor,
-    ref_latent: torch.Tensor,
-    mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Match command/depth latent predictions to stopped reference latents."""
-    if pred_latent.shape != ref_latent.shape:
-        raise ValueError("pred_latent and ref_latent must have the same shape")
-    if mask is not None and mask.shape != pred_latent.shape[:-1]:
-        raise ValueError("mask must match the latent leading dimensions")
-
-    # 只让有效参考样本贡献潜变量通道均方误差。
-    error = pred_latent - ref_latent.detach()
-    if mask is None:
-        total = error.square().mean()
-    else:
-        valid = mask.bool()
-        error = torch.where(valid[..., None], error, 0.)
-        total = error.square().sum() / (valid.sum().clamp_min(1) * pred_latent.shape[-1])
-    return total, {"loss_latent_alignment": total.detach()}
-
-
 def critic_loss(
     pred_values: torch.Tensor,
     ref_values: torch.Tensor,
@@ -95,4 +73,4 @@ def critic_loss(
     return total, {"loss_value": total.detach()}
 
 
-__all__ = ["imagined_actor_loss", "lambda_value_targets", "latent_alignment_loss", "critic_loss"]
+__all__ = ["imagined_actor_loss", "lambda_value_targets", "critic_loss"]

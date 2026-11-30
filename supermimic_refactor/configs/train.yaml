@@ -1,7 +1,7 @@
 defaults:
   - _self_
 
-output: ${hydra:runtime.cwd}/work/supermimic-refactor
+output: ${hydra:runtime.cwd}/work/supermimic-teacher
 
 log:
   wandb:
@@ -19,7 +19,6 @@ holosoma:
   num_envs: 4096
   num_variants: 10
   headless: true
-  depth_camera: true
 
 world_model:
   model:
@@ -34,10 +33,6 @@ world_model:
   horizon: 8
   grad_clip: 1.0
   bf16: true
-  depth:
-    batch_size: 256
-    weight: 1.0
-    stat_rate: 0.01
 
 policy:
   actor:
@@ -52,29 +47,7 @@ policy:
     critic_epochs: 5
     critic_minibatches: 4
     microbatch: 512
-    alignment_weight: 0.1
     cuda_graph: false
-  command:
-    interval: 250
-    standing_probability: 0.1
-    ranges: [[-1.5, 2.0], [-1.32, 1.32], [-3.35, 3.35]]
-    reward:
-      tracking_linear: 2.0
-      tracking_yaw: 2.0
-      tracking_linear_variance: 0.25
-      tracking_yaw_variance: 0.5
-      action_rate: 0.3
-      joint_limits: 2.0
-      torso_rate: 0.05
-      upright: 4.0
-      standing_pose: 0.5
-      moving_upper_pose: 0.1
-      standing_joint_velocity: 0.01
-      foot_slip: 0.2
-      standing_linear_threshold: 0.1
-      standing_yaw_threshold: 0.1
-      contact_height: 0.05
-      contact_width: 0.02
 
 train:
   seed: 42
@@ -84,7 +57,6 @@ train:
   wm_only_iterations: 500
   world_updates_per_iteration: 10
   utd: 0.4
-  mimic_env_fraction: 0.5
   collection_action_std: 0.1
   optimizer:
     lr: 0.0002

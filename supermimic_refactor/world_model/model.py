@@ -11,17 +11,14 @@ from .geometry import axis_angle_to_quat, quat_apply, quat_mul, quat_norm, quat_
 class WorldModel(nn.Module):
     """世界模型网络结构。
 
-    本体周围高程图 -> 地形 CNN -> 地形特征 z_terrain
-                                      ↓
-    状态 + PD 目标 + 物理上下文 + z_terrain -> 物理特征 z
-                                               ├─> 运动预测网络 -> state_dot
-    当前深度特征 z_depth -----------------------└─> 视觉预测网络 -> 深度特征增量 dz_depth_norm
+    本体周围高程图 → 地形 CNN → z_terrain ┐
+                                           ├→ 运动预测网络 → state_dot
+    状态 / PD 目标 / 物理上下文 ──────────┘
 
     模型只定义网络和增量预测，不负责归一化统计、状态积分及损失计算。
     """
 
     terrain_latent_dim = 32
-    depth_latent_dim = 32
     heightmap_shape = (15, 23)
 
     def __init__(self) -> None:
@@ -48,36 +45,18 @@ class WorldModel(nn.Module):
             nn.Linear(2048, STATE_DOT_DIM),
         )
 
-        # 在相同物理输入上预测下一步深度潜变量增量。
-        depth_input_dim = dynamics_input_dim + self.depth_latent_dim
-        self.depth_dynamics = nn.Sequential(
-            nn.Linear(depth_input_dim, 256), nn.LayerNorm(256), nn.GELU(),
-            nn.Linear(256, 256), nn.LayerNorm(256), nn.GELU(),
-            nn.Linear(256, self.depth_latent_dim),
-        )
-        nn.init.zeros_(self.depth_dynamics[-1].weight)
-        nn.init.zeros_(self.depth_dynamics[-1].bias)
-
     def forward(
         self,
         state_norm: torch.Tensor,
         applied_targets_norm: torch.Tensor,
         terrain: torch.Tensor,
         context_norm: torch.Tensor,
-        depth_latent_norm: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """预测机体系速度增量，以及可选的归一化深度特征增量。"""
-        # 编码局部地形，并与同一步的状态、PD 目标和物理上下文组成共享特征。
+    ) -> torch.Tensor:
+        """预测机体系速度增量。"""
         z_terrain = self.terrain_encoder(terrain.reshape(-1, 2, *self.heightmap_shape))
         z_terrain = z_terrain.reshape(*state_norm.shape[:-1], self.terrain_latent_dim)
         features = torch.cat((state_norm, applied_targets_norm, context_norm, z_terrain), -1)
-
-        # 物理分支始终预测速度增量；提供深度特征时同时执行视觉分支。
-        state_dot = self.dynamics(features)
-        if depth_latent_norm is None:
-            return state_dot, None
-        dz_depth_norm = self.depth_dynamics(torch.cat((features, depth_latent_norm), -1))
-        return state_dot, dz_depth_norm
+        return self.dynamics(features)
 
 
 def integrate_state(
