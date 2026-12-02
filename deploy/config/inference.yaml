@@ -1,9 +1,47 @@
 # Paths are relative to the repository root. CLI arguments override this file.
-# Set bundle here or pass --bundle. PD gains always come from student.onnx.
-bundle: null
+# Simulation uses checkpoint gains. run_real.sh selects robot mode.
+sim: true
+bundle: .local/models/t2-student-31dof-booster-pd
 log_file: .local/inference.log
-depth_endpoint: ipc:///tmp/php-t2-depth.sock
-ps5_device: null
-# null = loopback simulation; hardware requires an explicit local DDS interface IP.
-robot_ip: null
+# auto selects php_t2_depth for simulation or php_t2_robot_depth for hardware.
+depth_shm: auto
+# Discover the DualSense on startup and reconnect after unplugging it.
+ps5_device: auto
+# auto uses the Booster DDS XML profile in robot mode.
+robot_ip: auto
 domain_id: 0
+
+# Required in robot mode. Booster Deploy T2 BeyondMimic gains.
+# Waist/ankle pitch and roll use motor-side Kd.
+pd:
+  aa_head_yaw_joint:          {kp: 18.214394,  kd: 1.449455}
+  head_pitch_joint:          {kp: 18.214394,  kd: 1.449455}
+  left_shoulder_pitch_joint: {kp: 42.952518,  kd: 3.418053}
+  left_shoulder_roll_joint:  {kp: 34.614676,  kd: 2.754549}
+  left_elbow_pitch_joint:    {kp: 34.614676,  kd: 2.754549}
+  left_elbow_yaw_joint:      {kp: 34.614676,  kd: 2.754549}
+  left_wrist_pitch_joint:    {kp: 18.214394,  kd: 1.449455}
+  left_wrist_yaw_joint:      {kp: 18.214394,  kd: 1.449455}
+  left_wrist_roll_joint:     {kp: 18.214394,  kd: 1.449455}
+  right_shoulder_pitch_joint: {kp: 42.952518, kd: 3.418053}
+  right_shoulder_roll_joint:  {kp: 34.614676, kd: 2.754549}
+  right_elbow_pitch_joint:    {kp: 34.614676, kd: 2.754549}
+  right_elbow_yaw_joint:      {kp: 34.614676, kd: 2.754549}
+  right_wrist_pitch_joint:    {kp: 18.214394, kd: 1.449455}
+  right_wrist_yaw_joint:      {kp: 18.214394, kd: 1.449455}
+  right_wrist_roll_joint:     {kp: 18.214394, kd: 1.449455}
+  waist_pitch_joint:         {kp: 99.837519,  kd: 2.754549}
+  waist_roll_joint:          {kp: 132.424295, kd: 2.754549}
+  waist_yaw_joint:           {kp: 70.997986,  kd: 5.649840}
+  left_hip_pitch_joint:      {kp: 70.997986,  kd: 5.649840}
+  left_hip_roll_joint:       {kp: 70.997986,  kd: 5.649840}
+  left_hip_yaw_joint:        {kp: 70.997986,  kd: 5.649840}
+  left_knee_pitch_joint:     {kp: 70.997986,  kd: 5.649840}
+  left_ankle_pitch_joint:    {kp: 90.690730,  kd: 2.754549}
+  left_ankle_roll_joint:     {kp: 33.693992,  kd: 2.754549}
+  right_hip_pitch_joint:     {kp: 70.997986,  kd: 5.649840}
+  right_hip_roll_joint:      {kp: 70.997986,  kd: 5.649840}
+  right_hip_yaw_joint:       {kp: 70.997986,  kd: 5.649840}
+  right_knee_pitch_joint:    {kp: 70.997986,  kd: 5.649840}
+  right_ankle_pitch_joint:   {kp: 90.690730,  kd: 2.754549}
+  right_ankle_roll_joint:    {kp: 33.693992,  kd: 2.754549}

@@ -7,15 +7,15 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import mujoco
 from scipy.spatial.transform import Rotation
-from booster_assets import BOOSTER_ASSETS_DIR
-from booster_deploy.robots.t2 import T2_31DOF_CFG
+
+from deploy.robots.t2 import T2_MJCF_PATH
 
 
 TEST_COURSE = Path(__file__).resolve().parents[1] / "sim/assets/php_official_course.npy"
 
 def robot_spec():
     """Keep SDK joints/dynamics; use PHP's exact hand and foot contact geometry."""
-    path = Path(T2_31DOF_CFG.mjcf_path.replace("{BOOSTER_ASSETS_DIR}", str(BOOSTER_ASSETS_DIR)))
+    path = T2_MJCF_PATH
     source = Path(__file__).resolve().parents[2] / (
         "motion_matching/motion_matching/assets/robots/booster_t2/mjcf/t2_31dof_sphere_locked.xml")
     root, training = ET.parse(path).getroot(), ET.parse(source).getroot()

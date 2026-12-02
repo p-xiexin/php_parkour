@@ -1,118 +1,140 @@
-"""Single-port HTTP frontend for snapshots published by the Web backend."""
+"""Viser scene and diagnostic sidebar for the T2."""
 
-import json
-import mimetypes
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html import escape
 from pathlib import Path
-import threading
-from urllib.parse import urlsplit
+
+import numpy as np
+import viser
+
 from deploy.sim.control import SIM_ENDPOINT, request
+from deploy.web.scene import RobotScene
 
-import fast_simplification
-import mujoco
 
+def table(columns, rows):
+    header = ''.join(f'<th scope="col">{escape(title)}</th>' for title in columns)
+    body = ''.join(
+        '<tr>' + ''.join(f'<td>{escape(value)}</td>' for value in row) + '</tr>'
+        for row in rows
+    )
+    return f'<table class="t2-data"><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table>'
+
+
+def number(value, decimals=1):
+    return '—' if value is None else f'{value:.{decimals}f}'
+
+
+def depth_preview(frame):
+    gray = np.rint(np.clip((3.0 - frame) / 2.7, 0, 1) * 255).astype(np.uint8)
+    return np.repeat(gray[:, :, None], 3, axis=2)
 
 
 class WebServer:
     def __init__(self, model, host, port, source):
-        self.latest = b'null'
-        self.pose = b'null'
-        geometry = []
-        for index in range(model.ngeom):
-            g = model.geom(index)
-            if g.group[0] == 3 or g.rgba[3] == 0:
-                continue
-            item = dict(body=int(g.bodyid[0]), position=g.pos.tolist(), quaternion=g.quat.tolist(),
-                        color=g.rgba.tolist(), size=g.size.tolist())
-            kind = g.type[0]
-            if kind == mujoco.mjtGeom.mjGEOM_MESH:
-                mesh = model.mesh(g.dataid[0])
-                vertices = model.mesh_vert[mesh.vertadr[0]:mesh.vertadr[0]+mesh.vertnum[0]]
-                faces = model.mesh_face[mesh.faceadr[0]:mesh.faceadr[0]+mesh.facenum[0]]
-                if len(faces) > 3000:
-                    vertices, faces = fast_simplification.simplify(vertices, faces, target_count=3000)
-                item.update(type='mesh', vertices=vertices.tolist(), faces=faces.tolist())
-            elif kind == mujoco.mjtGeom.mjGEOM_PLANE:
-                item['type'] = 'plane'
-            elif kind == mujoco.mjtGeom.mjGEOM_BOX:
-                item['type'] = 'box'
-            elif kind == mujoco.mjtGeom.mjGEOM_SPHERE:
-                item['type'] = 'sphere'
-            else:
-                raise NotImplementedError(f'Web geometry {g.name}: {kind}')
-            geometry.append(item)
-        scene = json.dumps(dict(geometry=geometry, bodies=model.nbody, source=source)).encode()
-        root = Path(__file__).parent.resolve()
-        owner = self
+        label = 'T2 · Simulation' if source == 'sim' else 'T2 · Hardware'
+        self.server = viser.ViserServer(host=host, port=port, label=label, verbose=False)
+        try:
+            if port and self.server.get_port() != port:
+                raise OSError(f'Web port {port} is already in use')
+            self.scene = RobotScene(self.server, model, source)
+            gui = self.server.gui
+            gui.configure_theme(control_layout='fixed', control_width='large', show_logo=False,
+                                show_share_button=False, brand_color=(33, 115, 108))
+            css = Path(__file__).with_name('style.css').read_text()
+            gui.add_html(f'<style>{css}</style>')
+            self.depth_panel = gui.add_folder('Depth')
+            with self.depth_panel:
+                self.image = gui.add_image(np.zeros((1, 1, 3), dtype=np.uint8), format='png', visible=False)
+                self.no_image = gui.add_html('<div class="t2-empty">Waiting for depth</div>')
+                self.depth_scale = gui.add_html(
+                    '<div class="t2-scale"><span>0.3 m</span><i></i><span>3.0 m</span></div>',
+                    visible=False,
+                )
+            with gui.add_folder('Streams'):
+                self.streams = gui.add_html('')
+            with gui.add_folder('Robot'):
+                self.pose_label = gui.add_html('')
+                self.imu = gui.add_html('')
+            with gui.add_folder('Joints', expand_by_default=False):
+                self.joints = gui.add_html('')
+            self.sim_controls = None
+            if source == 'sim':
+                with gui.add_folder('Simulation', expand_by_default=False):
+                    self.harness = gui.add_html('')
+                    self.sim_controls = gui.add_button_group('Harness', ('Raise', 'Lower', 'Reset'), visible=False)
+                    self.sim_controls.on_click(self._sim_command)
+        except BaseException:
+            self.server.stop()
+            raise
+        self.depth_count = 0
+        self.has_pose = False
+        print(f'WEB_READY: http://{host}:{self.server.get_port()}', flush=True)
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                if source != 'sim' or self.path != '/api/sim':
-                    self.send_error(404)
-                    return
-                # Browser controls are same-origin JSON; never relay robot commands.
-                origin = self.headers.get('Origin')
-                if origin and urlsplit(origin).netloc != self.headers.get('Host'):
-                    self.send_error(403)
-                    return
-                if self.headers.get('Content-Type') != 'application/json':
-                    self.send_error(415)
-                    return
-                try:
-                    size = int(self.headers.get('Content-Length', '0'))
-                    if not 0 < size <= 256:
-                        raise ValueError('Invalid request size')
-                    message = json.loads(self.rfile.read(size))
-                    if not isinstance(message, dict) or message.get('action') not in ('raise','lower','reset'):
-                        raise ValueError('Unknown simulation command')
-                    result = request(SIM_ENDPOINT, message)
-                    code = 200
-                except (ValueError, RuntimeError, TimeoutError) as error:
-                    result, code = {'ok':False, 'error':str(error)}, 400
-                content = json.dumps(result).encode()
-                self.send_response(code)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(content)))
-                self.end_headers()
-                self.wfile.write(content)
+    def _sim_command(self, event):
+        if not self.sim_controls.visible:
+            return
+        action = event.target.value.lower()
+        try:
+            request(SIM_ENDPOINT, {'action': action})
+        except (ValueError, RuntimeError, TimeoutError) as error:
+            print(f'Simulation {action} failed: {error}', flush=True)
+            event.client.add_notification(title='Simulation', body=f'{action.capitalize()} failed.', color='red')
 
-            def do_GET(self):
-                path = urlsplit(self.path).path
-                if path == '/api/state':
-                    content, mime = owner.latest, 'application/json'
-                elif path == '/api/pose':
-                    content, mime = owner.pose, 'application/json'
-                elif path == '/api/scene':
-                    content, mime = scene, 'application/json'
-                else:
-                    file = (root / ('index.html' if path == '/' else path.lstrip('/'))).resolve()
-                    if not file.is_relative_to(root) or not file.is_file() or file.suffix not in ('.html', '.css', '.js'):
-                        self.send_error(404)
-                        return
-                    content = file.read_bytes()
-                    mime = mimetypes.guess_type(file.name)[0] or 'application/octet-stream'
-                self.send_response(200)
-                self.send_header('Content-Type', mime + '; charset=utf-8')
-                self.send_header('Content-Length', str(len(content)))
-                self.send_header('Cache-Control', 'no-store' if path.startswith('/api/') else 'no-cache')
-                self.end_headers()
-                self.wfile.write(content)
-
-            def log_message(self, *_):
-                pass  # Polling access logs aren't robot diagnostics.
-
-        self.server = ThreadingHTTPServer((host, port), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        print(f'WEB_READY: http://{host}:{port} (direct connection, no forwarding)', flush=True)
-
-    def publish(self, state=None, pose=None):
-        if state is not None:
-            self.latest = json.dumps(state, separators=(',', ':'), allow_nan=False).encode()
+    def publish(self, state, pose, *, update_status):
         if pose is not None:
-            self.pose = json.dumps(pose, separators=(',', ':'), allow_nan=False).encode()
+            self.scene.update(pose)
+            self.has_pose = True
+        streams = state['streams']
+        depth = streams['depth']
+        frame = state['depth']['pixels']
+        if frame is not None and depth['count'] != self.depth_count:
+            self.image.image = depth_preview(frame)
+            self.depth_count = depth['count']
+            self.image.visible = self.depth_scale.visible = True
+            self.no_image.visible = False
+
+        if not update_status:
+            return
+        self.depth_panel.label = 'Depth · Stale' if depth['status'] == 'stale' else 'Depth'
+        rows = []
+        for key, name in (('state', 'State'), ('command', 'Command'), ('depth', 'Depth'), ('world', 'World')):
+            if key == 'world' and state['source'] != 'sim':
+                continue
+            stream = streams[key]
+            age = stream['age_ms']
+            age_text = '—' if age is None else (f'{age / 1000:.1f} s' if age >= 1000 else f'{age:.0f} ms')
+            rows.append((name, stream['status'].capitalize(), number(stream['hz']), age_text))
+        self.streams.content = table(('Stream', 'Status', 'Hz', 'Age'), rows)
+
+        robot = state['robot']
+        if streams['state']['status'] == 'live':
+            pose_status = 'Live'
+        else:
+            pose_status = 'Last received' if self.has_pose else 'Model reference'
+        self.pose_label.content = f'<div class="t2-pose">Pose <strong>{pose_status}</strong></div>'
+        vectors = [('RPY (°)', robot['rpy_deg']), ('Gyro (rad/s)', robot['gyro'])]
+        if state['source'] == 'sim':
+            vectors.append(('Position (m)', robot['world_position']))
+        self.imu.content = table(('IMU / base', 'X', 'Y', 'Z'), [
+            (label, *(number(v, 2) for v in (values if values is not None else (None,) * 3)))
+            for label, values in vectors
+        ])
+
+        joints = state['joints']
+        values = []
+        for i, name in enumerate(joints['names']):
+            label = name.removeprefix('aa_').removesuffix('_joint').replace('left_', 'L ').replace('right_', 'R ')
+            values.append((label.replace('_', ' '), *(
+                number(joints[key][i]) if joints[key] is not None else '—'
+                for key in ('actual', 'target', 'velocity', 'effort')
+            )))
+        self.joints.content = table(('Joint', 'q (°)', 'Ref (°)', 'rad/s', 'N·m'), values)
+
+        if self.sim_controls is not None:
+            harness = (state['world'] or {}).get('harness', {})
+            self.harness.content = table(('Height (m)', 'Support (N)'), [
+                (number(harness.get('height'), 2), number(harness.get('force_n'), 0)),
+            ])
+            self.sim_controls.visible = streams['world']['status'] == 'live'
 
     def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join()
+        self.server.stop()

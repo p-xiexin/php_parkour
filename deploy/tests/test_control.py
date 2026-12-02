@@ -1,142 +1,341 @@
 """Ownership and motor-publication invariants; no robot or simulator required."""
 import unittest
-from collections import deque
-from pathlib import Path
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
+import booster_robotics_sdk_python as sdk
 import numpy as np
-from holosoma_inference.inputs.api.commands import StateCommand as C
-from deploy.inference.runtime import PolicyRuntime, GatedInterface
+from deploy.inference.inputs import Request
+from deploy.inference.console import Dashboard
+from deploy.inference.inputs import PS5Input
+from deploy.inference.policy import Policy, JointCommand
+from deploy.inference.fsm import FSM, Mode
+from deploy.inference.run import prepare, run_task, tick
+from deploy.inference.runtime import ControlAccess, Session, GatedInterface
+from deploy.bridges.t2_sdk import BoosterOwnership
+from deploy.sim.control import SimulatorOwnership
 
 
 def runtime():
-    r = PolicyRuntime.__new__(PolicyRuntime)
-    p = Mock()
-    p.num_dofs = 25
-    p._stiff_hold_kd = np.ones(25)
-    p._damping_mode_active = False
-    p.STIFF_BLEND_TICKS = 100
-    p._stiff_blend_count = 0
-    p._handle_stop_policy.side_effect = lambda: setattr(p, '_damping_mode_active', True)
-    r.policy = p
-    r.interface = Mock(enabled=False)
-    r.interface.get_low_state.return_value = np.zeros((1, 60))
-    r.depth = Mock()
-    r.inputs = Mock(ready=True, hint="")
-    r.inputs.poll_velocity.return_value = NS(lin_vel=(1., 0.), ang_vel=.2)
-    r.inputs.poll_commands.return_value = []
-    r.ownership = Mock()
-    r.state = '只读准备'
-    r.missing = []
-    r.acquired = False
-    r.takeover_attempted = False
-    r.velocity = (0., 0., 0.)
-    r.error = ''
-    r._ready = Mock(return_value=[])
-    r.refresh_status = Mock()
-    r.contract = NS(control_dt=.01, bundle=Path("model"))
-    return r
+    policy = Mock(spec=Policy)
+    policy.num_dofs = 25
+    policy._stiff_hold_kd = np.ones(25)
+    policy._damping_mode_active = False
+    policy._handle_stop_policy.side_effect = lambda: setattr(policy, '_damping_mode_active', True)
+    policy.damping_command.side_effect = lambda: Policy.damping_command(policy)
+    policy.ramp_done = False
+    policy.use_policy_action = True
+    zero = np.zeros(25)
+    policy.standing_command.return_value = JointCommand(zero, zero, zero)
+    policy.decode_action.return_value = JointCommand(zero, zero, zero)
+    policy.measure_inference.side_effect = nullcontext
+    policy.latency_tracker = Mock()
+    policy.latency_tracker.measure.side_effect = lambda _: nullcontext()
+
+    io = Session(None, .01, Mock(access=ControlAccess.LOCKED), Mock(), Mock(ready=True, hint=''), Mock())
+    io.interface.get_low_state.return_value = np.zeros((1, 60))
+    io.inputs.poll_velocity.return_value = NS(lin_vel=(1., 0.), ang_vel=.2)
+    io.inputs.poll_commands.return_value = []
+    io.inputs.poll.side_effect = lambda: PS5Input.poll(io.inputs)
+    io.missing_inputs = Mock(return_value=[])
+    return FSM(), policy, io
 
 
 class ControlTests(unittest.TestCase):
-    def take(self, r):
-        r.step()
-        r.inputs.poll_commands.return_value = ['takeover']; r.step()
+    def take(self, fsm, policy, io):
+        io.inputs.poll_commands.return_value = [Request.TOGGLE_CONTROL]
+        tick(fsm, policy, io)
 
     def test_preparation_is_inference_only_and_early_takeover_ignored(self):
-        r = runtime()
-        r.inputs.poll_commands.return_value = ['takeover']; r.step()
-        self.assertEqual(r.state, '待接管')
-        r.policy.rl_inference.assert_called_once()
-        r.policy.policy_action.assert_not_called()
-        r.interface.send_low_command.assert_not_called()
-        r.ownership.acquire.assert_not_called()
+        fsm, policy, io = runtime()
+        io.missing_inputs.side_effect = [['深度'], []]
+        pending_edges = [Request.TOGGLE_CONTROL]
+        io.inputs.poll_commands.side_effect = lambda: [pending_edges.pop()] if pending_edges else []
+        policy.rl_inference.side_effect = lambda _: pending_edges.append(Request.TOGGLE_CONTROL)
+        trace = Mock()
+        trace.attach_mock(policy.reset_history, 'reset_history')
+        trace.attach_mock(policy.rl_inference, 'rl_inference')
+
+        prepare(policy, io, Mock())
+
+        self.assertEqual(trace.mock_calls, [
+            call.reset_history(), call.rl_inference(io.interface.get_low_state.return_value), call.reset_history(),
+        ])
+        self.assertEqual(io.missing_inputs.call_count, 2)
+        io.missing_inputs.side_effect = None
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode, Mode.WAIT)
+        policy.rl_inference.assert_called_once()
+        policy.decode_action.assert_not_called()
+        io.interface.send_low_command.assert_not_called()
+        io.ownership.acquire.assert_not_called()
+        pending_edges.append(Request.TOGGLE_CONTROL)
+        tick(fsm, policy, io)
+        io.ownership.acquire.assert_called_once_with()
+
+    def test_warmup_failure_never_enters_control_loop(self):
+        _, policy, io = runtime()
+        policy.rl_inference.side_effect = ValueError('invalid warmup output')
+        with patch('deploy.inference.run.tick', side_effect=AssertionError('control started')) as control_tick, \
+                patch('deploy.inference.run.signal.signal'), self.assertRaisesRegex(ValueError, 'invalid warmup output'):
+            run_task(policy, io, Mock())
+        control_tick.assert_not_called()
+        io.interface.send_low_command.assert_not_called()
+        io.ownership.release.assert_not_called()
 
     def test_takeover_requires_confirmation_before_publish(self):
-        r = runtime()
-        r.step()
-        r.ownership.acquire.side_effect = RuntimeError('RPC rejected')
+        fsm, policy, io = runtime()
+        tick(fsm, policy, io)
+        io.ownership.acquire.side_effect = RuntimeError('RPC rejected')
         with self.assertRaisesRegex(RuntimeError, 'RPC rejected'):
-            r.inputs.poll_commands.return_value = ['takeover']; r.step()
-        self.assertFalse(r.acquired)
-        self.assertFalse(r.interface.enabled)
-        r.interface.send_low_command.assert_not_called()
+            io.inputs.poll_commands.return_value = [Request.TOGGLE_CONTROL]
+            tick(fsm, policy, io)
+        self.assertFalse(io.custom_confirmed)
+        self.assertEqual(io.interface.access, ControlAccess.ARMED)
+        io.interface.send_low_command.assert_not_called()
 
     def test_a_is_gated_by_completed_transition_and_b_wins(self):
-        r = runtime(); self.take(r)
-        self.assertEqual(r.state, '阻尼')
-        r.inputs.poll_commands.return_value = [C.START]; r.step()
-        self.assertEqual(r.state, '阻尼')
-        r.inputs.poll_commands.return_value = [C.INIT]; r.step()
-        self.assertEqual(r.state, '站姿过渡')
-        r.inputs.poll_commands.return_value = [C.START]; r.step()
-        self.assertEqual(r.state, '站姿过渡')
-        r.policy._stiff_blend_count = 101; r.step()
-        self.assertEqual(r.state, '站姿保持')
-        r.step(); self.assertEqual(r.state, 'Policy 运行')
-        r.inputs.poll_commands.return_value = [C.START, C.INIT, C.STOP]; r.step()
-        self.assertEqual(r.state, '阻尼')
-        self.assertEqual(r.velocity, (0., 0., 0.))
+        fsm, policy, io = runtime()
+        self.take(fsm, policy, io)
+        self.assertEqual(fsm.mode.value, '阻尼')
+        io.inputs.poll_commands.return_value = [Request.POLICY]
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode.value, '阻尼')
+        io.inputs.poll_commands.return_value = [Request.STAND]
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode.value, '站姿过渡')
+        io.inputs.poll_commands.return_value = [Request.POLICY]
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode.value, '站姿过渡')
+        policy.ramp_done = True
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode.value, '站姿保持')
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode.value, 'Policy 运行')
+        io.inputs.poll_commands.return_value = [Request.POLICY, Request.STAND, Request.DAMPING]
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode.value, '阻尼')
+        self.assertEqual(fsm.velocity, (0., 0., 0.))
 
-    def test_fault_damps_without_state_reads_and_does_not_resume(self):
-        r = runtime(); self.take(r)
-        r.interface.get_low_state.reset_mock()
-        r.fault(TimeoutError('depth stale'))
-        r.interface.get_low_state.assert_not_called()
-        self.assertEqual(r.state, '异常')
-        r.inputs.poll_commands.return_value = [C.START]; r.step()
-        self.assertEqual(r.state, '异常')
-        r.inputs.poll_commands.return_value = [C.STOP]; r.step()
-        self.assertEqual(r.state, '阻尼')
+    def test_first_policy_tick_seeds_history_before_inference_and_send(self):
+        fsm, policy, io = runtime()
+        self.take(fsm, policy, io)
+        fsm.mode = Mode.STAND_HOLD
+        io.inputs.poll_commands.return_value = [Request.POLICY]
+        seed, observation_state = np.ones((1, 60)), np.full((1, 60), 2.)
+        io.interface.get_low_state.side_effect = [seed, observation_state]
+        trace = Mock()
+        for name in ('reset_history', 'prepare_obs_for_rl', 'infer_action', 'remember_action', 'decode_action'):
+            trace.attach_mock(getattr(policy, name), name)
+        trace.attach_mock(io.interface.send_low_command, 'send_low_command')
+
+        tick(fsm, policy, io)
+
+        self.assertEqual([event[0] for event in trace.mock_calls], [
+            'reset_history', 'prepare_obs_for_rl', 'infer_action', 'remember_action', 'decode_action', 'send_low_command',
+        ])
+        self.assertIs(policy.reset_history.call_args.args[0], seed)
+        self.assertIs(policy.prepare_obs_for_rl.call_args.args[0], observation_state)
+        action = policy.infer_action.return_value
+        policy.remember_action.assert_called_once_with(action)
+        policy.decode_action.assert_called_once_with(action)
+
+    def test_repeated_stand_button_restarts_ramp_and_hold_requires_successful_send(self):
+        fsm, policy, io = runtime()
+        self.take(fsm, policy, io)
+        io.inputs.poll_commands.return_value = [Request.STAND]
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode, Mode.STAND_RAMP)
+
+        policy.ramp_done = True
+        io.interface.send_low_command.side_effect = RuntimeError('publish failed')
+        with self.assertRaisesRegex(RuntimeError, 'publish failed'):
+            tick(fsm, policy, io)
+        self.assertEqual(policy._handle_init_state.call_count, 2)
+        self.assertEqual(fsm.mode, Mode.STAND_RAMP)
+
+    def test_control_error_ends_loop_and_damps_without_state_reads(self):
+        fsm, policy, io = runtime()
+        self.take(fsm, policy, io)
+        io.inputs.poll_commands.return_value = []
+        io.missing_inputs.return_value = ['深度']
+        io.inputs.poll.reset_mock()
+        io.interface.get_low_state.reset_mock()
+        policy.damping_command.reset_mock()
+        ui = Mock()
+        ui.update.side_effect = AssertionError('Control loop continued after error')
+
+        with patch('deploy.inference.run.prepare'), patch('deploy.inference.run.FSM', return_value=fsm), \
+                patch('deploy.inference.run.signal.signal'), \
+                self.assertRaisesRegex(TimeoutError, '深度'):
+            run_task(policy, io, ui)
+
+        io.inputs.poll.assert_called_once_with()
+        io.interface.get_low_state.assert_not_called()
+        policy.damping_command.assert_called()
+        io.ownership.release.assert_called_once_with()
+        self.assertEqual(io.access, ControlAccess.LOCKED)
+
+    def test_depth_heartbeat_falls_back_to_stand_with_policy_mode_displayed(self):
+        fsm, policy, io = runtime()
+        self.take(fsm, policy, io)
+        fsm.mode = Mode.POLICY
+        io.inputs.poll_commands.return_value = []
+        io.interface.send_low_command.reset_mock()
+        policy._check_depth_liveness.side_effect = lambda: setattr(policy, 'use_policy_action', False)
+
+        tick(fsm, policy, io)
+
+        self.assertEqual(fsm.mode, Mode.POLICY)
+        policy.standing_command.assert_called_once_with(io.interface.get_low_state.return_value)
+        policy.prepare_obs_for_rl.assert_not_called()
+        io.interface.send_low_command.assert_called_once()
 
     def test_missing_controller_blocks_takeover_and_hotplug_still_requires_takeover(self):
         import time
-        r = runtime()
-        r._ready = PolicyRuntime._ready.__get__(r)
-        r.interface.receive_count = 1
-        r.interface.receive_stamp = time.monotonic()
-        r.depth.frame = np.zeros((1,1,58,87))
-        r.depth.stamp = time.monotonic()
-        r.inputs.ready = False
-        r.inputs.poll_commands.return_value = ['takeover']; r.step()
-        self.assertEqual(r.state, '只读准备')
-        self.assertIn('遥控器', r.missing)
-        r.policy.rl_inference.assert_not_called()
-        r.interface.send_low_command.assert_not_called()
-        r.inputs.ready = True
-        r.inputs.poll_commands.return_value = ['takeover']; r.step()
-        self.assertEqual(r.state, '待接管')
-        r.ownership.acquire.assert_not_called()
-        r.inputs.poll_commands.return_value = ['takeover']; r.step()
-        self.assertEqual(r.state, '阻尼')
-        r.inputs.ready = False
-        r.inputs.poll_commands.return_value = []
-        with self.assertRaises(TimeoutError) as error:
-            r.step()
-        r.fault(error.exception)
-        self.assertEqual(r.state, '异常')
-        r.inputs.ready = True
-        r.step()
-        self.assertEqual(r.state, '异常')
+        fsm, policy, io = runtime()
+        del io.missing_inputs
+        io.interface.receive_count = 1
+        io.interface.receive_stamp = time.monotonic()
+        io.depth.frame = np.zeros((1,1,58,87))
+        io.depth.stamp = time.monotonic()
+        io.inputs.ready = False
+        io.inputs.poll_commands.return_value = [Request.TOGGLE_CONTROL]
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode, Mode.WAIT)
+        self.assertIn('遥控器', fsm.missing)
+        policy.rl_inference.assert_not_called()
+        io.interface.send_low_command.assert_not_called()
+        io.inputs.ready = True
+        io.inputs.poll_commands.return_value = []
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode, Mode.WAIT)
+        policy.rl_inference.assert_not_called()
+        io.ownership.acquire.assert_not_called()
+        io.inputs.poll_commands.return_value = [Request.TOGGLE_CONTROL]
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode.value, '阻尼')
+        io.inputs.ready = False
+        io.inputs.poll_commands.return_value = []
+        with self.assertRaisesRegex(TimeoutError, '遥控器'):
+            tick(fsm, policy, io)
 
     def test_lock_releases_ownership_and_closes_gate(self):
-        r = runtime(); self.take(r)
-        r.step()
-        r.ownership.release.assert_called_once()
-        self.assertFalse(r.acquired)
-        self.assertFalse(r.interface.enabled)
-        self.assertEqual(r.state, '待接管')
-        r.inputs.zero.assert_called_once()
+        fsm, policy, io = runtime()
+        self.take(fsm, policy, io)
+        tick(fsm, policy, io)
+        io.ownership.release.assert_called_once()
+        self.assertFalse(io.custom_confirmed)
+        self.assertEqual(io.interface.access, ControlAccess.LOCKED)
+        self.assertEqual(fsm.mode.value, '待接管')
+        io.inputs.zero.assert_called_once()
 
-    def test_failed_release_keeps_damping_available(self):
-        r = runtime(); self.take(r)
-        r.ownership.release.side_effect = RuntimeError('release rejected')
-        with self.assertRaisesRegex(RuntimeError, 'release rejected'):
-            r.step()
-        self.assertTrue(r.acquired)
-        self.assertTrue(r.interface.enabled)
-        r.fault(RuntimeError('release rejected'))
-        self.assertEqual(r.state, '异常')
+    def test_walk_ignores_policy_and_remains_steerable_until_damping(self):
+        fsm, policy, io = runtime()
+        io.ownership = BoosterOwnership.__new__(BoosterOwnership)
+        client = io.ownership.client = Mock()
+        client.SetCustomModeEntryPolicy.return_value = None
+        client.ChangeMode.return_value = None
+        client.GetMode.return_value = NS(mode=sdk.RobotMode.kCustom)
+        client.SendApiRequestFireAndForget.return_value = 0
+        io.ownership.pending_mode = io.ownership.mode_report = None
+        self.take(fsm, policy, io)
+        io.interface.send_low_command.reset_mock()
+        io.inputs.poll_commands.return_value = [Request.WALK]
+        tick(fsm, policy, io)
+        io.ownership._on_mode(NS(current_mode=int(sdk.RobotMode.kWalking)))
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode, Mode.WALK)
+        self.assertFalse(io.custom_confirmed)
+        self.assertEqual(io.access, ControlAccess.ARMED)
+        for requests in ([], [Request.POLICY]):
+            with self.subTest(requests=requests):
+                client.reset_mock()
+                io.inputs.poll_commands.return_value = requests
+                tick(fsm, policy, io)
+                self.assertEqual(fsm.mode, Mode.WALK)
+                self.assertIsNone(io.pending_mode)
+                self.assertEqual(client.mock_calls, [call.MoveCommand(.3, 0., .1)])
+                io.interface.send_low_command.assert_not_called()
+        io.inputs.poll_commands.return_value = [Request.DAMPING]
+        tick(fsm, policy, io)
+        io.ownership._on_mode(NS(current_mode=int(sdk.RobotMode.kDamping)))
+        io.inputs.poll_commands.return_value = []
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode, Mode.OFFICIAL_DAMPING)
+        io.interface.send_low_command.assert_not_called()
+
+    def test_circle_supersedes_unconfirmed_walk(self):
+        fsm, policy, io = runtime()
+        io.ownership = Mock(spec=BoosterOwnership)
+        self.take(fsm, policy, io)
+        io.interface.send_low_command.reset_mock()
+        io.inputs.poll_commands.return_value = [Request.WALK]
+        tick(fsm, policy, io)
+        io.inputs.poll_commands.return_value = [Request.DAMPING, Request.WALK]
+        tick(fsm, policy, io)
+        self.assertEqual(io.ownership.request_mode.call_args_list, [
+            call(sdk.RobotMode.kWalking), call(sdk.RobotMode.kDamping)])
+        io.ownership.poll_mode.assert_not_called()
+        io.interface.send_low_command.assert_not_called()
+
+    def test_square_is_ignored_while_locked_and_by_sim_infer(self):
+        fsm, policy, io = runtime()
+        io.ownership = Mock(spec=BoosterOwnership)
+        io.inputs.poll_commands.return_value = [Request.WALK]
+        tick(fsm, policy, io)
+        tick(fsm, policy, io)
+        io.ownership.request_mode.assert_not_called()
+        io.ownership = Mock(spec=SimulatorOwnership)
+        io.ownership.poll_reset.return_value = False
+        self.take(fsm, policy, io)
+        io.inputs.poll_commands.return_value = [Request.WALK]
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode, Mode.CUSTOM_DAMPING)
+        self.assertTrue(io.custom_confirmed)
+
+    def test_sim_reset_closes_gate_and_discards_same_tick_takeover(self):
+        fsm, policy, io = runtime()
+        io.ownership = Mock(spec=SimulatorOwnership)
+        io.ownership.poll_reset.return_value = False
+        self.take(fsm, policy, io)
+        self.assertTrue(io.custom_confirmed)
+        io.interface.send_low_command.reset_mock()
+        io.ownership.poll_reset.return_value = True
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode, Mode.WAIT)
+        self.assertFalse(io.custom_confirmed)
+        self.assertEqual(io.interface.access, ControlAccess.LOCKED)
+        io.inputs.zero.assert_called_once()
+        io.interface.send_low_command.assert_not_called()
+        io.ownership.release.assert_not_called()
+        self.assertEqual(io.ownership.acquire.call_count, 1)
+        io.ownership.poll_reset.return_value = False
+        io.inputs.poll_commands.return_value = []
+        tick(fsm, policy, io)
+        self.assertEqual(fsm.mode.value, '待接管')
+        io.inputs.poll_commands.return_value = [Request.TOGGLE_CONTROL]
+        tick(fsm, policy, io)
+        self.assertTrue(io.custom_confirmed)
+        self.assertEqual(io.ownership.acquire.call_count, 2)
+        policy.rl_inference.assert_not_called()
+
+    def test_shutdown_retries_failed_release_and_control_error_propagates(self):
+        fsm, policy, io = runtime()
+        self.take(fsm, policy, io)
+        io.ownership.release.side_effect = [RuntimeError('release rejected'), None]
+        io.inputs.poll.reset_mock()
+        ui = Mock()
+        ui.update.side_effect = AssertionError('Control loop continued after failed release')
+
+        with patch('deploy.inference.run.prepare'), patch('deploy.inference.run.FSM', return_value=fsm), \
+                patch('deploy.inference.run.signal.signal'), \
+                self.assertRaisesRegex(RuntimeError, 'release rejected'):
+            run_task(policy, io, ui)
+
+        io.inputs.poll.assert_called_once_with()
+        self.assertEqual(io.ownership.release.call_count, 2)
+        self.assertEqual(io.access, ControlAccess.LOCKED)
 
     def test_gate_rejects_motor_publish(self):
         g = GatedInterface.__new__(GatedInterface)
@@ -144,33 +343,63 @@ class ControlTests(unittest.TestCase):
             g.send_low_command(None, None, None)
 
     def test_readonly_exit_does_not_command_or_release(self):
-        r = runtime(); r.stop()
-        r.interface.send_low_command.assert_not_called()
-        r.ownership.release.assert_not_called()
+        _, policy, io = runtime()
+        io.shutdown(policy)
+        io.interface.send_low_command.assert_not_called()
+        io.ownership.release.assert_not_called()
 
     def test_acquired_exit_damps_and_releases(self):
-        r = runtime(); self.take(r); r.stop()
-        r.ownership.release.assert_called_once()
-        self.assertFalse(r.interface.enabled)
-        kw = r.interface.send_low_command.call_args.kwargs
+        fsm, policy, io = runtime()
+        self.take(fsm, policy, io)
+        io.shutdown(policy)
+        io.ownership.release.assert_called_once()
+        self.assertEqual(io.interface.access, ControlAccess.LOCKED)
+        kw = io.interface.send_low_command.call_args.kwargs
         self.assertFalse(np.any(kw['kp_override']))
         self.assertTrue(np.all(kw['kd_override']>0))
 
     def test_polling_does_not_create_received_frequency(self):
-        r = runtime()
-        r.refresh_status = PolicyRuntime.refresh_status.__get__(r)
-        r.interface.receive_count = r.depth.receive_count = r.inputs.receive_count = 7
-        r.policy.inference_count = 1
-        r.policy.inference_ms = 2
-        r.policy.active_velocity_command_idx = 0
-        r.policy.SPEED_MODE_LABELS = ['LOW']
-        r.policy.speed_mode = 0
-        r.interface.receive_stamp = 0
-        r.depth.stamp = 0
-        r.ownership.label = 'test'
-        r.samples = deque()
-        for _ in range(4):r.refresh_status()
-        self.assertEqual(r.status['rates'], [0.]*4)
+        fsm, policy, io = runtime()
+        dashboard = Dashboard()
+        io.interface.receive_count = io.depth.receive_count = io.inputs.receive_count = 7
+        policy.inference_count = 1
+        policy.inference_ms = 2
+        io.ownership.label = 'test'
+        for _ in range(4):
+            dashboard.update(fsm, policy, io)
+        self.assertEqual(dashboard.status['rates'], [0.]*4)
+
+
+class BoosterOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        self.ownership = BoosterOwnership.__new__(BoosterOwnership)
+        self.ownership.client = self.client = Mock()
+
+    def test_python_void_returns_still_require_mode_confirmation(self):
+        self.client.SetCustomModeEntryPolicy.return_value = None
+        self.client.ChangeMode.return_value = None
+        self.client.GetMode.side_effect = [NS(mode=sdk.RobotMode.kCustom), NS(mode=sdk.RobotMode.kDamping)]
+        self.ownership.acquire()
+        self.ownership.release()
+        self.assertEqual(self.client.mock_calls, [
+            call.SetCustomModeEntryPolicy(sdk.CustomModeEntryPolicy.kZeroTorque),
+            call.ChangeMode(sdk.RobotMode.kCustom), call.GetMode(),
+            call.ChangeMode(sdk.RobotMode.kDamping), call.GetMode(),
+        ])
+
+    def test_entry_policy_error_blocks_custom_mode(self):
+        self.client.SetCustomModeEntryPolicy.side_effect = RuntimeError('RPC rejected')
+        with self.assertRaisesRegex(RuntimeError, 'RPC rejected'):
+            self.ownership.acquire()
+        self.client.ChangeMode.assert_not_called()
+
+    def test_void_change_mode_does_not_skip_confirmation_timeout(self):
+        self.client.ChangeMode.return_value = None
+        self.client.GetMode.return_value = NS(mode=sdk.RobotMode.kDamping)
+        with patch('deploy.bridges.t2_sdk.time.monotonic', side_effect=[0., 0., 3.1]), \
+             patch('deploy.bridges.t2_sdk.time.sleep'):
+            with self.assertRaisesRegex(TimeoutError, 'mode confirmation timed out'):
+                self.ownership._change_mode(sdk.RobotMode.kCustom)
 
 
 if __name__ == '__main__':

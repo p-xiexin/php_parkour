@@ -8,7 +8,7 @@ torch
 scipy
 evdev
 pyzmq
-fast-simplification==0.2.0
+viser==1.0.27
 
 rich
 loguru

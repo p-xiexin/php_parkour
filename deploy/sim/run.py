@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import time
-import struct
+import yaml
 import zmq
 
 import mujoco
@@ -16,7 +16,10 @@ from booster_deploy.controllers.mujoco_controller import MujocoController
 from booster_deploy.robots.t2 import T2_31DOF_CFG
 from booster_sdk_transport import SimBridge
 
-from deploy.sim.control import SIM_ENDPOINT
+from deploy.sim.control import SIM_ENDPOINT, SIM_WORLD_ENDPOINT
+from deploy.sim.gamepad import SimGamepad
+from deploy.bridges.depth import DepthSharedMemoryWriter, SIM_DEPTH_SHM
+from deploy.inference.config import DEFAULT_CONFIG, load_inference_settings
 from deploy.robots.t2 import T2Contract
 from deploy.robots.scene import make_scene, sole_height, TEST_COURSE
 
@@ -34,9 +37,10 @@ class Harness:
         self.force_n = 0.
 
     def command(self, action, data):
-        if action not in ('raise', 'lower'):
+        steps = {'raise': .05, 'lower': -.05, 'raise_fine': .01, 'lower_fine': -.01}
+        if action not in steps:
             raise ValueError('未知吊架命令')
-        self.height = float(np.clip(self.height + (.05 if action=='raise' else -.05),
+        self.height = float(np.clip(self.height + steps[action],
                                    self.initial_height-.3, self.initial_height+1.))
 
     def apply(self, data):
@@ -52,16 +56,35 @@ class Harness:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--bundle", required=True)
+    parser.add_argument("--bundle", help="Student bundle (default: bundle in deploy/config/inference.yaml)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--terrain", type=Path, default=TEST_COURSE)
-    parser.add_argument("--camera-endpoint", default="ipc:///tmp/php-t2-camera.sock")
-    parser.add_argument("--world-endpoint", default="ipc:///tmp/php-t2-world.sock")
+    parser.add_argument("--depth-shm", default=SIM_DEPTH_SHM)
+    parser.add_argument("--world-endpoint", default=SIM_WORLD_ENDPOINT)
+    parser.add_argument("--ps5-device", help="Optional evdev path for the simulation gamepad")
     parser.add_argument("--seconds", type=float, default=0, help="0 = run until Ctrl+C; otherwise wall-clock seconds")
-    parser.add_argument("--viewer", action="store_true")
+    parser.add_argument("--viewer", action="store_true",
+                        help="Open a local MuJoCo window (requires a graphical desktop)")
     args = parser.parse_args()
+    if args.viewer:
+        import glfw
+        from mujoco import viewer
+
+        # MuJoCo launches GLFW on a background thread and waits for a window handle.
+        # Check the display here so a desktop connection failure exits at startup.
+        if not glfw.init():
+            parser.error("--viewer requires access to a graphical desktop; start from a desktop terminal")
+    try:
+        bundle = args.bundle
+        if bundle is None:
+            settings, _ = load_inference_settings(DEFAULT_CONFIG)
+            bundle = settings.get('bundle')
+        if not bundle:
+            parser.error('--bundle or bundle in deploy/config/inference.yaml is required')
+        contract = T2Contract.load(bundle)
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
+        parser.error(str(error))
     args.output.mkdir(parents=True, exist_ok=True)
-    contract = T2Contract.load(args.bundle)
     cfg = ControllerCfg(
         robot=T2_31DOF_CFG,
         policy_dt=contract.control_dt,
@@ -91,47 +114,66 @@ def main():
     actuator = np.array([model.actuator(n).id for n in T2_31DOF_CFG.joint_names])
     torque_limit = np.array(T2_31DOF_CFG.effort_limit)
     bridge = SimBridge()
-    camera = zmq.Context.instance().socket(zmq.PUB)
-    camera.bind(args.camera_endpoint)
+    depth = DepthSharedMemoryWriter(args.depth_shm)
     world = zmq.Context.instance().socket(zmq.PUB)
     world.bind(args.world_endpoint)
     renderer = mujoco.Renderer(model, height=60, width=106)
     renderer.enable_depth_rendering()
     render_option = mujoco.MjvOption()
     render_option.geomgroup[3] = 0  # Do not render collision proxies into the camera.
-    view = mujoco.viewer.launch_passive(model, data) if args.viewer else None
+    view = viewer.launch_passive(model, data, show_left_ui=False, show_right_ui=False) if args.viewer else None
+    if view is not None:
+        with view.lock():
+            flags = mujoco.mjtRndFlag
+            for effect in (flags.mjRND_SHADOW, flags.mjRND_REFLECTION, flags.mjRND_SKYBOX,
+                           flags.mjRND_FOG, flags.mjRND_HAZE):
+                view.user_scn.flags[effect] = 0
+            view.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+            view.cam.trackbodyid = model.body("trunk").id
+            view.cam.distance = 4.
+            view.cam.azimuth = 135.
+            view.cam.elevation = -20.
     trace = []
     command_trace = []
     sample_times = []
     first_command_time = None
     begin = time.monotonic()
     tick = 0
-    print("SIM_READY: loopback DDS domain 73", flush=True)
+    gamepad = SimGamepad(args.ps5_device)
+
+    def apply_control(action, expected_reset=None):
+        nonlocal armed, command_baseline, reset_count
+        if action in ('reset', 'lock'):
+            armed = False
+            command_baseline = bridge.command()[0]
+            if action == 'reset':
+                mujoco.mj_resetData(model, data)
+                data.qpos[:] = initial_qpos
+                mujoco.mj_forward(model, data)
+                harness.reset()
+                reset_count += 1
+        elif action == 'resume':
+            if expected_reset != reset_count:
+                raise RuntimeError('仿真已重置，请重新接管')
+            command_baseline = bridge.command()[0]
+            armed = True
+        else:
+            harness.command(action, data)
+
+    print(f"SIM_READY: loopback DDS domain 73 / raw depth shm {args.depth_shm}", flush=True)
     try:
         while args.seconds == 0 or time.monotonic() - begin < args.seconds:
+            if view is not None and not view.is_running():
+                break
             if controls.poll(0):
                 message = controls.recv_json()
                 try:
-                    action = message.get('action')
-                    if action == 'reset':
-                        mujoco.mj_resetData(model, data)
-                        data.qpos[:] = initial_qpos
-                        mujoco.mj_forward(model, data)
-                        harness.reset()
-                        armed = False
-                        command_baseline = bridge.command()[0]
-                        reset_count += 1
-                    elif action == 'lock':
-                        armed = False
-                        command_baseline = bridge.command()[0]
-                    elif action == 'resume':
-                        command_baseline = bridge.command()[0]
-                        armed = True
-                    else:
-                        harness.command(action, data)
+                    apply_control(message.get('action'), message.get('reset_count', reset_count))
                     controls.send_json({'ok':True})
                 except (ValueError, RuntimeError, TimeoutError) as error:
                     controls.send_json({'ok':False, 'error':str(error)})
+            for action in gamepad.poll():
+                apply_control(action)
             received, command = bridge.command()
             if armed and received > command_baseline:
                 if first_command_time is None:
@@ -159,7 +201,7 @@ def main():
                            data.sensor("angular-velocity").data.tolist(),
                            data.sensor("php_accelerometer").data.tolist())
             renderer.update_scene(data, camera="php_depth", scene_option=render_option)
-            camera.send(struct.pack("<d", time.monotonic()) + np.asarray(renderer.render(), dtype=np.float32).tobytes())
+            depth.publish(renderer.render(), stamp=time.monotonic())
             if view is not None:
                 view.sync()
             if tick % 2 == 0:
@@ -172,6 +214,8 @@ def main():
             time.sleep(max(0., begin + tick * contract.control_dt - time.monotonic()))
     except KeyboardInterrupt:
         pass
+    finally:
+        gamepad.close()
     poses = np.asarray(trace).reshape(-1, model.nq)
     commands = np.asarray(command_trace).reshape(-1, 31, 5)
     active = commands[:, list(contract.hardware_indices), 3].max(axis=1) > 0
@@ -191,7 +235,7 @@ def main():
     (args.output / "simulation.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report), flush=True)
     renderer.close()
-    camera.close(linger=0)
+    depth.close()
     if view is not None:
         view.close()
     world.close(linger=0)

@@ -1,221 +1,146 @@
-"""Interactive ownership state machine around unmodified Holosoma inference."""
+"""T2 设备会话。管理设备生命周期、SDK 模式确认和关节发送权限。"""
 
-from collections import deque
-from dataclasses import replace
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from enum import Enum, auto
 import time
 
-import numpy as np
-import onnxruntime
-from holosoma_inference.inputs.api.commands import StateCommand
-from holosoma_inference.policies.depth_distillation import DepthDistillationPolicy
-from deploy.bridges.depth import DepthSubscriber
-from deploy.bridges.t2_sdk import T2Interface
+from holosoma_inference.config.config_types.inference import InferenceConfig
+
+from deploy.bridges.t2_sdk import BoosterOwnership, T2Interface
+from deploy.inference.depth import DepthInput
+from deploy.inference.inputs import PS5Input
+from deploy.inference.policy import Policy, policy_config
 from deploy.robots.t2 import T2Contract
+from deploy.sim.control import SimulatorOwnership
+
+
+class ControlAccess(Enum):
+    LOCKED = auto()
+    ARMED = auto()   # 已尝试接管，尚无关节发送权限，退出时仍需释放。
+    CUSTOM = auto()
 
 
 class GatedInterface(T2Interface):
-    enabled = False
+    access = ControlAccess.LOCKED
 
     def send_low_command(self, *args, **kwargs):
-        if not self.enabled:
+        if self.access is not ControlAccess.CUSTOM:
             raise RuntimeError('Motor publication attempted before confirmed takeover')
         return super().send_low_command(*args, **kwargs)
 
 
-class InteractivePolicy(DepthDistillationPolicy):
-    def __init__(self, config, depth, inputs, interface):
-        self.interface = interface
-        self.inference_count = 0
-        self.inference_ms = None
-        self._operator_enabled = False
-        self._injected_sensors = {"depth": depth}
-        self._injected_velocity_input = inputs
-        self._injected_command_provider = inputs
-        super().__init__(config)
-        self._handle_init_state()
+@dataclass
+class Session:
+    config: InferenceConfig
+    control_dt: float
+    interface: GatedInterface
+    depth: DepthInput
+    inputs: PS5Input
+    ownership: BoosterOwnership | SimulatorOwnership
 
-    def _create_onnx_session(self, model_path):
-        options = onnxruntime.SessionOptions()
-        options.intra_op_num_threads = 1
-        options.inter_op_num_threads = 1
-        return onnxruntime.InferenceSession(model_path, sess_options=options,
-                                            providers=["CPUExecutionProvider"])
+    @property
+    def access(self):
+        return self.interface.access
 
-    def _init_waist_joint_indices(self):
-        # T2's IMU frame is already the trunk; no G1 pelvis-to-torso transform.
-        self._waist_joint_info = []
+    @property
+    def custom_confirmed(self):
+        return self.access is ControlAccess.CUSTOM
 
-    def _handle_start_policy(self):
-        self._operator_enabled = True
-        super()._handle_start_policy()
+    @property
+    def is_hardware(self):
+        return isinstance(self.ownership, BoosterOwnership)
 
-    def _handle_stop_policy(self):
-        self._operator_enabled = False
-        super()._handle_stop_policy()
+    @property
+    def pending_mode(self):
+        pending = self.ownership.pending_mode if self.is_hardware else None
+        return pending[0] if pending is not None else None
 
-    def _apply_velocity(self, command):
-        if self._operator_enabled:
-            super()._apply_velocity(command)
-
-    def _init_communication_components(self):
-        pass  # The read-only receiver was initialized before policy construction.
-
-    def _handle_init_state(self):
-        self._operator_enabled = False
-        DepthDistillationPolicy._handle_init_state(self)
-
-    def rl_inference(self, state):
-        begin = time.monotonic()
-        result = super().rl_inference(state)
-        self.inference_ms = (time.monotonic() - begin) * 1000
-        self.inference_count += 1
-        if not np.isfinite(result).all():
-            raise ValueError('Non-finite policy output')
-        return result
-
-    def reset_history(self):
-        self._initialize_history_state()
-        self.depth_frame_buffer.clear()
-        self.last_policy_action[:] = 0
-
-
-class PolicyRuntime:
-    def __init__(self, bundle, depth_endpoint, inputs, ownership, *, domain=73, interface='127.0.0.1'):
-        self.contract = T2Contract.load(bundle)
-        config = self.contract.inference_config()
-        self.config = replace(config, task=replace(config.task, velocity_input='injected', state_input='injected'))
-        self.depth = DepthSubscriber(depth_endpoint)
-        self.interface = GatedInterface(self.config.robot, domain, interface)
-        self.inputs, self.ownership = inputs, ownership
-        self.policy = None
-        self.state = '只读准备'
-        self.error = ''
-        self.missing = ['机器人', '深度', '遥控器', '推理']
-        self.acquired = False
-        self.takeover_attempted = False
-        self.velocity = (0., 0., 0.)
-        self.samples = deque(maxlen=180)
-        self.status = {}
-
-    def _ready(self):
-        now = time.monotonic()
-        return [name for name, ready in (
-            ('机器人', self.interface.receive_count and now-self.interface.receive_stamp < .5),
-            ('深度', self.depth.frame is not None and now-self.depth.stamp < .5),
-            ('遥控器', self.inputs.ready)) if not ready]
-
-    def _damping(self):
-        # Does not read stale state or depth. Zero Kp and torque on all joints.
-        p = self.policy
-        if not p._damping_mode_active:
-            p._handle_stop_policy()
-        self.interface.send_low_command(np.zeros(p.num_dofs), np.zeros(p.num_dofs), np.zeros(p.num_dofs),
-                                        kp_override=np.zeros(p.num_dofs), kd_override=p._stiff_hold_kd)
-        self.velocity = (0., 0., 0.)
-
-    def step(self):
+    def missing_inputs(self):
+        """读取最新深度，列出尚未就绪或已过期的输入。"""
         self.depth.poll()
-        velocity = self.inputs.poll_velocity()
-        commands = self.inputs.poll_commands()
-        takeover = 'takeover' in commands
-        if takeover and self.acquired:
-            self._damping()
-            self.ownership.release()
-            self.interface.enabled = False
-            self.acquired = self.takeover_attempted = False
-            self.state = '待接管'
-            self.error = ''
-            self.inputs.zero()
-            self.refresh_status()
-            return
-        self.missing = self._ready()
-        if self.missing:
-            if self.acquired:
-                raise TimeoutError('数据未就绪：' + ' / '.join(self.missing))
-            self.state = '只读准备'
-            self.refresh_status()
-            return
-        if self.policy is None:
-            self.policy = InteractivePolicy(self.config, self.depth, self.inputs, self.interface)
-        p = self.policy
-        if self.state == '只读准备':
-            p.reset_history()
-            p.rl_inference(self.interface.get_low_state())  # Dry run: no publication.
-            p.reset_history()
-            self.state = '待接管'
-            takeover = False  # A key pressed during preparation cannot take ownership.
-        if self.state == '待接管' and takeover:
-            self.state = '接管中'
-            self.refresh_status()
-            self.takeover_attempted = True
-            self.ownership.acquire()
-            self.acquired = self.interface.enabled = True
-            self.state = '阻尼'
-            commands = []  # No buffered button press may arm motion on takeover.
-        if not self.acquired:
-            self.refresh_status()
-            return
-        if StateCommand.STOP in commands:
-            self.state = '阻尼'
-            self.error = ''
-        elif StateCommand.INIT in commands and self.state != '异常':
-            p._handle_init_state()
-            self.state = '站姿过渡'
-        elif StateCommand.START in commands and self.state == '站姿保持':
-            p.reset_history()
-            p._handle_start_policy()
-            self.state = 'Policy 运行'
-        if self.state in ('阻尼', '异常'):
-            self._damping()
-        elif self.state == 'Policy 运行':
-            p._apply_velocity(velocity)
-            p.policy_action()
-            self.velocity = (*velocity.lin_vel, velocity.ang_vel)
-        elif self.state in ('站姿过渡', '站姿保持'):
-            self.velocity = (0., 0., 0.)
-            p.policy_action()
-            if p._stiff_blend_count > p.STIFF_BLEND_TICKS:
-                self.state = '站姿保持'
-        self.refresh_status()
-
-    def fault(self, error):
-        self.error = str(error)
-        self.state = '异常'
-        self.velocity = (0., 0., 0.)
-        if self.acquired:
-            self._damping()
-        self.refresh_status()
-
-    def refresh_status(self):
         now = time.monotonic()
-        counts = (self.interface.receive_count, self.depth.receive_count, self.inputs.receive_count,
-                  self.policy.inference_count if self.policy else 0)
-        self.samples.append((now, counts))
-        while len(self.samples)>2 and self.samples[1][0] < now-1:
-            self.samples.popleft()
-        t, old = self.samples[0]
-        rates = [(a-b)/(now-t) if now>t else 0. for a,b in zip(counts, old)]
-        self.status = dict(state=self.state, missing=self.missing + ([] if self.policy else ['推理']),
-                           error=self.error, rates=rates, velocity=self.velocity,
-                           input_hint=self.inputs.hint, buttons=getattr(self.inputs, "button_status", ""),
-                           inference_ms=self.policy.inference_ms if self.policy else None,
-                           ownership=self.ownership.label,
-                           command=self.policy._command_name(self.policy.active_velocity_command_idx) if self.policy else '—')
+        missing = [name for name, ready in (
+            ('机器人', self.interface.receive_count and now - self.interface.receive_stamp < .5),
+            ('深度', self.depth.frame is not None and now - self.depth.stamp < .5),
+            ('遥控器', self.inputs.ready)) if not ready]
+        if isinstance(self.ownership, SimulatorOwnership) and self.ownership.reset_count is None:
+            missing.append('仿真状态')
+        return missing
 
-    def stop(self):
-        self.state = '退出中'
-        self.velocity = (0., 0., 0.)
-        self.refresh_status()
+    def poll_startup_inputs(self):
+        """启动期间读取手柄和仿真状态，返回仍需等待的输入。"""
+        self.inputs.poll()
+        self.poll_sim_reset()
+        return self.missing_inputs()
+
+    def poll_sim_reset(self):
+        """仿真重置同时撤销关节权限，丢弃重置前的摇杆和按键。"""
+        if not isinstance(self.ownership, SimulatorOwnership) or not self.ownership.poll_reset():
+            return False
+        self.interface.access = ControlAccess.LOCKED
+        self.inputs.zero()
+        return True
+
+    def acquire(self):
+        """在确认接管前保留释放责任，确认后才开关节发送。"""
+        self.interface.access = ControlAccess.ARMED
+        self.ownership.acquire()
+        self.interface.access = ControlAccess.CUSTOM
+
+    def release(self):
+        self.ownership.release()
+        self.interface.access = ControlAccess.LOCKED
+        self.inputs.zero()
+
+    def request_mode(self, target):
+        """先停止关节发送，再发异步 SDK 请求。请求失败时仍能用手柄释放。"""
+        self.interface.access = ControlAccess.ARMED
+        self.ownership.request_mode(target)
+
+    def poll_mode(self):
+        return self.ownership.poll_mode()
+
+    def send_walk_velocity(self, velocity):
+        forward, lateral, yaw = velocity
+        self.ownership.client.MoveCommand(.3 * forward, .3 * lateral, .5 * yaw)
+
+    def send_joint_command(self, command):
+        self.interface.send_low_command(command.q, command.dq, command.tau,
+                                        kp_override=command.kp, kd_override=command.kd)
+
+    def shutdown(self, policy: Policy):
+        """退出时在 Custom 连续发送半秒阻尼，随后关闭关节发送并释放控制权。"""
         try:
-            if self.acquired:
+            if self.custom_confirmed:
                 end = time.monotonic() + .5
                 while time.monotonic() < end:
-                    self._damping()
-                    time.sleep(self.contract.control_dt)
+                    self.send_joint_command(policy.damping_command())
+                    time.sleep(self.control_dt)
         finally:
-            try:
-                if self.takeover_attempted:
-                    self.ownership.release()
-            finally:
-                self.interface.enabled = False
-                self.depth.close()
+            if self.access is not ControlAccess.LOCKED:
+                self.interface.access = ControlAccess.ARMED
+                self.ownership.release()
+                self.interface.access = ControlAccess.LOCKED
+
+
+@contextmanager
+def open_session(cfg, contract: T2Contract):
+    config = policy_config(contract)
+    with ExitStack() as resources:
+        inputs = PS5Input(cfg.ps5_device)
+        resources.callback(inputs.close)
+        depth = DepthInput(cfg.depth_shm)
+        resources.callback(depth.close)
+        # Initialize the DDS factory on the receiver before constructing the RPC client.
+        interface = GatedInterface(config.robot, cfg.domain_id, cfg.interface, hardware_pd=contract.hardware_pd)
+        resources.callback(interface.subscriber.CloseChannel)
+        resources.callback(interface.publisher.CloseChannel)
+
+        if cfg.sim:
+            ownership = SimulatorOwnership(cfg.world_endpoint)
+            resources.callback(ownership.close)
+        else:
+            ownership = BoosterOwnership()
+            resources.callback(ownership.states.CloseChannel)
+        yield Session(config, contract.control_dt, interface, depth, inputs, ownership)

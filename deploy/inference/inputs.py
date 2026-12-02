@@ -1,42 +1,64 @@
-"""Host-side PS5 input with hot-plug detection and held takeover controls."""
+"""Host-side PS5 input and T2 operator bindings."""
 
 from collections import deque
+from enum import Enum, auto
 import errno
 import time
 
 import evdev
-from holosoma_inference.inputs.api.commands import StateCommand, VelCmd
+from holosoma_inference.inputs.api.commands import VelCmd
+from deploy.ps5 import find_ps5
 
 
-def find_ps5():
-    """Select one DualSense gamepad, excluding its touchpad and motion devices."""
-    candidates = []
-    axes = {evdev.ecodes.ABS_X, evdev.ecodes.ABS_Y, evdev.ecodes.ABS_RX, evdev.ecodes.ABS_Z, evdev.ecodes.ABS_RZ}
-    buttons = {evdev.ecodes.BTN_SOUTH, evdev.ecodes.BTN_EAST, evdev.ecodes.BTN_NORTH}
-    for path in sorted(evdev.list_devices()):
-        device = evdev.InputDevice(path)
-        try:
-            caps = device.capabilities(absinfo=False)
-            dualsense = device.info.vendor == 0x054c and (
-                device.info.product in (0x0ce6, 0x0df2) or 'dualsense' in device.name.lower())
-            if dualsense and axes.issubset(caps.get(evdev.ecodes.EV_ABS, [])) and buttons.issubset(caps.get(evdev.ecodes.EV_KEY, [])):
-                candidates.append(path)
-        finally:
-            device.close()
-    if not candidates:
-        return None
-    if len(candidates) > 1:
-        raise RuntimeError('检测到多个 PS5 手柄，请用 --ps5-device 指定：' + ', '.join(candidates))
-    return candidates[0]
+class Button(Enum):
+    CROSS = '×'
+    CIRCLE = '○'
+    TRIANGLE = '△'
+    SQUARE = '□'
+    L1 = 'L1'
+    R1 = 'R1'
+    L2 = 'L2'
+    R2 = 'R2'
+    L2_R2_HOLD = '长按 L2+R2 1 秒'
+
+
+class Request(Enum):
+    POLICY = auto()
+    DAMPING = auto()
+    STAND = auto()
+    WALK = auto()
+    TOGGLE_CONTROL = auto()
+
+
+# 修改 infer 手柄操作时只改这张表，控制台提示也从这里读取。
+BINDINGS = {
+    Button.CROSS: Request.DAMPING,
+    Button.CIRCLE: Request.POLICY,
+    Button.TRIANGLE: Request.STAND,
+    Button.SQUARE: Request.WALK,
+    Button.L2_R2_HOLD: Request.TOGGLE_CONTROL,
+}
+
+
+def button_label(request: Request) -> str:
+    labels = [button.value for button, action in BINDINGS.items() if action is request]
+    return ' / '.join(labels) or '未绑定'
+
+
+_EVDEV_BUTTONS = {
+    evdev.ecodes.BTN_SOUTH: Button.CROSS,
+    evdev.ecodes.BTN_EAST: Button.CIRCLE,
+    evdev.ecodes.BTN_NORTH: Button.TRIANGLE,
+    evdev.ecodes.BTN_WEST: Button.SQUARE,
+    evdev.ecodes.BTN_TL: Button.L1,
+    evdev.ecodes.BTN_TR: Button.R1,
+    evdev.ecodes.ABS_Z: Button.L2,
+    evdev.ecodes.ABS_RZ: Button.R2,
+}
 
 
 class PS5Input:
-    BUTTONS = {
-        evdev.ecodes.BTN_SOUTH: StateCommand.START,
-        evdev.ecodes.BTN_EAST: StateCommand.STOP,
-        evdev.ecodes.BTN_NORTH: StateCommand.INIT,
-        evdev.ecodes.BTN_TL: StateCommand.STAND_TOGGLE,
-    }
+    TRIGGERS = {evdev.ecodes.ABS_Z, evdev.ecodes.ABS_RZ}
 
     def __init__(self, path=None):
         self.path = path
@@ -44,11 +66,10 @@ class PS5Input:
         self.receive_count = 0
         self.axes = {}
         self.values = {}
-        self.commands = []
+        self._presses = []
         self.next_scan = 0.
         self.hint = '请连接手柄'
         self.button_history = deque(maxlen=6)
-        self.button_status = ''
         self.keys = set()
         self.previous_buttons = set()
         self.combo_released = False
@@ -57,6 +78,10 @@ class PS5Input:
     @property
     def ready(self):
         return self.device is not None
+
+    @property
+    def button_status(self):
+        return '  '.join(self.button_history)
 
     def start(self):
         """Connection is polled without blocking the control loop."""
@@ -84,14 +109,14 @@ class PS5Input:
         self.previous_buttons = self._button_set()
         self.combo_released = False
         self.combo_since = None
-        self.commands.clear()
+        self._presses.clear()
         self.hint = ''
 
     def close(self):
         if self.device is not None:
             self.device.close()
             self.device = None
-        self.commands.clear()
+        self._presses.clear()
         self.values.clear()
         self.keys.clear()
         self.previous_buttons.clear()
@@ -124,37 +149,28 @@ class PS5Input:
 
     def _record_buttons(self):
         buttons = self._button_set()
-        labels = {evdev.ecodes.BTN_SOUTH:'×', evdev.ecodes.BTN_EAST:'○',
-                  evdev.ecodes.BTN_NORTH:'△', evdev.ecodes.BTN_WEST:'□',
-                  evdev.ecodes.BTN_TL:'L1', evdev.ecodes.BTN_TR:'R1',
-                  evdev.ecodes.ABS_Z:'L2', evdev.ecodes.ABS_RZ:'R2'}
-        pressed = buttons-self.previous_buttons
-        names = [label for code,label in labels.items() if code in pressed]
-        if names:
-            self.button_history.append('+'.join(names))
-            self.button_status = '  '.join(self.button_history)
-        for code in pressed:
-            if code in self.BUTTONS:
-                self.commands.append(self.BUTTONS[code])
+        pressed = buttons - self.previous_buttons
+        new_presses = [button for code, button in _EVDEV_BUTTONS.items() if code in pressed]
+        if new_presses:
+            self.button_history.append('+'.join(button.value for button in new_presses))
+            self._presses.extend(new_presses)
         self.previous_buttons = buttons
         # Observe releases within an evdev batch, not only the last state.
-        triggers = {evdev.ecodes.ABS_Z, evdev.ecodes.ABS_RZ}
-        if not triggers.issubset(buttons):
+        if not self.TRIGGERS.issubset(buttons):
             self.combo_since = None
-        if not triggers.intersection(buttons):
+        if not self.TRIGGERS.intersection(buttons):
             self.combo_released = True
 
-    def _poll_takeover(self):
-        triggers = {evdev.ecodes.ABS_Z, evdev.ecodes.ABS_RZ}
+    def _poll_trigger_hold(self):
         buttons = self._button_set()
-        if not triggers.intersection(buttons):
+        if not self.TRIGGERS.intersection(buttons):
             self.combo_released = True
-        if triggers.issubset(buttons) and self.combo_released:
+        if self.TRIGGERS.issubset(buttons) and self.combo_released:
             now = time.monotonic()
             if self.combo_since is None:
                 self.combo_since = now
             if now-self.combo_since >= 1.:
-                self.commands.append('takeover')
+                self._presses.append(Button.L2_R2_HOLD)
                 self.combo_since = None
                 self.combo_released = False
         else:
@@ -164,6 +180,11 @@ class PS5Input:
         info = self.axes[code]
         value = 2 * (self.values[code] - info.min) / (info.max - info.min) - 1
         return 0. if abs(value) < .12 else -value
+
+    def poll(self):
+        # Draining evdev updates both axes and queued button edges.
+        velocity = self.poll_velocity()
+        return velocity, self.poll_commands()
 
     def poll_velocity(self):
         try:
@@ -177,19 +198,26 @@ class PS5Input:
             self.close()
         if not self.ready:
             return VelCmd((0., 0.), 0.)
-        self._poll_takeover()
+        self._poll_trigger_hold()
         return VelCmd((self._axis(evdev.ecodes.ABS_Y), self._axis(evdev.ecodes.ABS_X)),
                       self._axis(evdev.ecodes.ABS_RX))
 
-    def poll_commands(self):
-        commands, self.commands = self.commands, []
-        return commands
+    def poll_commands(self) -> list[Request]:
+        requests = [BINDINGS[button] for button in self._presses if button in BINDINGS]
+        self._presses.clear()
+        return requests
+
+    def discard_pending(self):
+        """丢弃积压按键和未完成的长按，等待下一次新按键。"""
+        self._presses.clear()
+        self.combo_since = None
+        self.combo_released = self.ready and self.TRIGGERS.isdisjoint(self._button_set())
 
     def zero(self):
         for code in (evdev.ecodes.ABS_X, evdev.ecodes.ABS_Y, evdev.ecodes.ABS_RX):
             if code in self.axes:
                 info = self.axes[code]
                 self.values[code] = (info.min+info.max)/2
-        self.commands.clear()
+        self._presses.clear()
         self.combo_since = None
         self.combo_released = False

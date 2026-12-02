@@ -7,17 +7,17 @@ import numpy as np
 import zmq
 from scipy.spatial.transform import Rotation
 from booster_deploy.robots.t2 import T2_31DOF_CFG
-from deploy.bridges.depth import DepthSubscriber
+from deploy.bridges.depth import DepthSharedMemoryReader
 
 
 class RobotState:
-    def __init__(self, model, sdk, source, depth_endpoint, world_endpoint=None):
+    def __init__(self, model, sdk, source, depth_shm, world_endpoint=None):
         self.model, self.sdk, self.source = model, sdk, source
         self.data = mujoco.MjData(model)
         self.names = T2_31DOF_CFG.joint_names
         self.addresses = [model.joint(n).qposadr[0] for n in self.names]
         self.limits = np.rad2deg([model.joint(n).range for n in self.names]).tolist()
-        self.depth = DepthSubscriber(depth_endpoint)
+        self.depth = DepthSharedMemoryReader(depth_shm)
         self.world_socket = None
         if source == 'sim':
             self.world_socket = zmq.Context.instance().socket(zmq.SUB)
@@ -72,9 +72,6 @@ class RobotState:
             mujoco.mj_forward(self.model, self.data)
             pose = dict(stamp=now, position=display_position, position_known=position is not None,
                         bodies=dict(position=self.data.xpos.tolist(),quaternion=self.data.xquat.tolist()))
-        pixels = None
-        if self.depth.frame is not None:
-            pixels = np.round((self.depth.frame.reshape(58,87)+.5)*2.7+.3,3).tolist()
         state = dict(stamp=now, source=self.source, streams=streams,
                      robot=dict(world_position=position,
                                 rpy_deg=np.rad2deg(sdk['rpy']).tolist() if feedback is not None else None,
@@ -85,7 +82,7 @@ class RobotState:
                                  velocity=feedback[:,1].tolist() if feedback is not None else None,
                                  effort=feedback[:,2].tolist() if feedback is not None else None,
                                  target=np.rad2deg(command[:,0]).tolist() if command is not None else None),
-                     depth=dict(pixels=pixels), world=world, events=list(self.events),
+                     depth=dict(pixels=self.depth.frame), world=world, events=list(self.events),
                      command_type=sdk['command_type'] if sdk['command_count'] else None)
         return state, pose
 
