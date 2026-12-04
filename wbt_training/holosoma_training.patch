@@ -229,3 +229,25 @@ index 3b9384c..e85caac 100644
          self.push_interval_s[env_ids] = samples
 
      def _set_max_push_tensor(self, values: Sequence[float]) -> None:
+diff --git a/src/holosoma/holosoma/sensors/warp/camera_sensor.py b/src/holosoma/holosoma/sensors/warp/camera_sensor.py
+index 41298d2..49811cf 100644
+--- a/src/holosoma/holosoma/sensors/warp/camera_sensor.py
++++ b/src/holosoma/holosoma/sensors/warp/camera_sensor.py
+@@ -48,6 +48,7 @@ class CameraSensor(BaseSensor):
+         self.width = int(config.width)
+         self.height = int(config.height)
+         self.horizontal_fov = math.radians(config.horizontal_fov_deg)
++        self.calibrated_intrinsics = getattr(config, "intrinsics", None)
+         self.far_plane = float(config.max_range)
+         self.calculate_depth = bool(config.calculate_depth)
+         self.graph: Graph | None = None
+@@ -63,6 +64,9 @@ class CameraSensor(BaseSensor):
+         focal_x = center_x / math.tan(self.horizontal_fov / 2)
+         focal_y = center_y / math.tan(vertical_fov / 2)
+
++        if self.calibrated_intrinsics is not None:
++            focal_x, focal_y, center_x, center_y = self.calibrated_intrinsics
++
+         intrinsics = wp.mat44(
+             focal_x,
+             0.0,

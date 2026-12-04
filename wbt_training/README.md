@@ -76,8 +76,8 @@ CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   python -m pytest -q -p no:cacheprovider wbt_training/tests/test_t2_actuator.py
 ```
 
-Setup applies `holosoma_training.patch` for root-state and depth-history
-refresh after motion resets. Existing environments can apply it once with
+Setup applies `holosoma_training.patch` for training fixes, TensorBoard logging,
+and calibrated camera intrinsics. Existing environments can apply it once with
 `git -C thirdparty/holosoma apply ../../wbt_training/holosoma_training.patch`.
 
 ## Setup

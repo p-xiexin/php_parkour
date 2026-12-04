@@ -39,6 +39,8 @@ from wbt_training.config_values.t2_training import (
     t2_distill_command,
     t2_distill_curriculum,
     t2_distill_observation,
+    t2_student_reward,
+    t2_student_randomization,
     t2_terrain_command,
     t2_terrain_randomization,
     t2_terrain_reward,
@@ -313,6 +315,8 @@ t2_wbt_terrain_ref = ExperimentConfig(
 t2_wbt_terrain_warp_distill_finetune = replace(
     t2_wbt_terrain_ref,
     training=replace(_student_training, name="t2_depth_student_finetune"),
+    reward=t2_student_reward,
+    randomization=t2_student_randomization,
     algo=_distill_algo_base,
     command=t2_distill_command,
     observation=t2_distill_observation,
@@ -321,6 +325,7 @@ t2_wbt_terrain_warp_distill_finetune = replace(
 t2_wbt_terrain_warp_distill = replace(
     t2_wbt_terrain_warp_distill_finetune,
     training=replace(_student_training, name="t2_depth_student"),
+    reward=t2_terrain_reward,
     algo=_distill_algo_pure,
 )
 

@@ -11,7 +11,7 @@ from holosoma.config_types.observation import (
     ObsTermCfg,
 )
 from holosoma.config_types.randomization import RandomizationTermCfg
-from holosoma.config_types.reward import RewardManagerCfg
+from holosoma.config_types.reward import RewardManagerCfg, RewardTermCfg
 from holosoma.config_types.termination import TerminationManagerCfg
 from holosoma.sensors.warp.camera_config.d435i_depth_config import RsD435iConfig
 
@@ -39,13 +39,18 @@ from wbt_training.config_values.terrain import (
 class T2RsD435iConfig(RsD435iConfig):
     """Virtual front camera; shared by training and MuJoCo deployment."""
 
+    # Measured rectified depth: 544x448, K=(208.71294, 208.88338, 272, 224), D=[].
+    # Preserve the full field of view at the existing ray sampling resolution.
+    intrinsics = (208.71294 * 106 / 544, 208.88338 * 60 / 448, 53.0, 30.0)
+    horizontal_fov_deg = 105.0  # Diagnostic only; ray generation uses K above.
     asset_meshes_root = str(T2_ASSET_DIR / "depth_meshes")
-    base_link_frame = {"cam_front_depth": "trunk"}
-    offset = {"cam_front_depth": {"offset_pos": (0.18, 0.0, 0.35), "offset_rot": (0.0, 27.0, 0.0)}}
+    # Approximate left lens from official head STL; not factory optical calibration.
+    base_link_frame = {"cam_front_depth": "head_pitch_link"}
+    offset = {"cam_front_depth": {"offset_pos": (0.0868, 0.0349, 0.0824), "offset_rot": (0.0, 34.9, 0.0)}}
     ray_cast_bodies = {
         "trunk": "trunk.obj",
         "head_yaw_link": "head_yaw_link.obj",
-        "head_pitch_link": "head_pitch_link.obj",
+        # Camera is inside this mesh; omit its opaque lens/cover from depth rays.
         "left_shoulder_pitch_link": "left_shoulder_pitch_link.obj",
         "left_shoulder_roll_link": "left_shoulder_roll_link.obj",
         "left_elbow_pitch_link": "left_elbow_pitch_link.obj",
@@ -131,6 +136,21 @@ t2_terrain_randomization = replace(
         ),
     },
 )
+t2_student_randomization = replace(
+    t2_terrain_randomization,
+    setup_terms={
+        **t2_terrain_randomization.setup_terms,
+        "push_randomizer_state": replace(
+            t2_terrain_randomization.setup_terms["push_randomizer_state"],
+            params={
+                **t2_terrain_randomization.setup_terms["push_randomizer_state"].params,
+                # Additive velocity impulse: x/y/z (m/s), roll/pitch/yaw (rad/s).
+                "max_push_vel": [0.5, 0.5, 0.2, 0.52, 0.52, 0.1],
+            },
+        ),
+    },
+)
+
 t2_terrain_reward = RewardManagerCfg(
     terms={
         **wbt_terrain_reward_terms,
@@ -143,6 +163,34 @@ t2_terrain_reward = RewardManagerCfg(
         ),
     },
 )
+
+
+def stand_still(env):
+    """Squared leg posture error for STOP (one-hot index 0) commands only.
+
+    Delegate posture cost to Holosoma, using its effective default joint pose.
+    The reward manager applies the negative weight and timestep scaling.
+    """
+    from holosoma.managers.reward.terms.locomotion import pose
+
+    command = env.command_manager.get_state("motion_command")
+    stopped = command.vel_cmd[:, 0] > 0.5
+    leg_names = set(env.robot_config.lower_dof_names)
+    pose_weights = [float(name in leg_names) for name in env.dof_names]
+    return pose(env, pose_weights=pose_weights) * stopped
+
+
+t2_student_reward = replace(
+    t2_terrain_reward,
+    terms={
+        **t2_terrain_reward.terms,
+        "stand_still": RewardTermCfg(
+            func="wbt_training.config_values.t2_training:stand_still",
+            weight=-1.0,
+        ),
+    },
+)
+
 t2_terrain_termination = TerminationManagerCfg(
     terms={
         "timeout": wbt_timeout,

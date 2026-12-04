@@ -128,6 +128,34 @@ def write_native(path, value=1, *, frames=3):
     return data
 
 
+@pytest.mark.parametrize("packed_first", [True, False])
+def test_packed_clips_preserve_teacher_terrain_and_source_mapping(tmp_path, packed_first):
+    packed, single = tmp_path / "packed", tmp_path / "single"
+    path = packed / "sample_motion.npz"
+    data = write_native(path, frames=4)
+    data["motion_ends"] = np.array([False, True, False, True])
+    data["source_record_json"] = np.array(['{"source":"packed"}'] * 4)
+    np.savez(path, **data)
+    write_terrain(packed / "sample_terrain.npy", value=7)
+    write_native(single / "sample_motion.npz", frames=2)
+    roots = [packed, single] if packed_first else [single, packed]
+    counts, motion_path, terrain_path, _ = multi_motion_helpers.pull_paired_from_wandb_registry(
+        [root.as_uri() for root in roots]
+    )
+    assert counts == ([2, 1] if packed_first else [1, 2])
+    with np.load(motion_path) as motion:
+        expected_indices = [0] * 4 + [1] * 2 if packed_first else [0] * 2 + [1] * 4
+        np.testing.assert_array_equal(motion["motion_idxs"], expected_indices)
+        np.testing.assert_array_equal(motion["motion_ends"], [False, True] * 3)
+        records = ['{"source":"packed"}'] * 4
+        expected_records = records + [""] * 2 if packed_first else [""] * 2 + records
+        np.testing.assert_array_equal(motion["source_record_json"], expected_records)
+    with np.load(terrain_path) as terrain:
+        expected_counts = [0, 1, 2, 2] if packed_first else [0, 0, 1, 2]
+        np.testing.assert_array_equal(terrain["obj_count_list"], expected_counts)
+        np.testing.assert_array_equal(terrain["obj_list"][:, 0, 0], [7, 7])
+
+
 def write_terrain(path, value=1, *, boxes=1):
     data = np.tile([[[value, 0, 0.3, 1, 0, 0, 0, 0.5, 0.8, 0.6]]], (boxes, 2, 1))
     np.save(path, data)

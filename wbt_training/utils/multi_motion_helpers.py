@@ -39,6 +39,10 @@ def combine_motions(input_files: list[str | Path]) -> Path:
                 d["motion_ends"][-1] = True
             data_list.append(d)
 
+    if any("source_record_json" in d for d in data_list):
+        for d in data_list:
+            d.setdefault("source_record_json", np.full(len(d["joint_pos"]), "", dtype="U1"))
+
     # Keys that are scalar metadata — keep from first file, don't concatenate.
     # - fps: scalar
     # - joint_names / body_names: per-motion metadata, identical across files
@@ -160,7 +164,8 @@ def pull_paired_from_wandb_registry(
     Returns
     -------
     motion_counts : list[int]
-        Number of motion files contributed by each registry entry.
+        Number of motion clips contributed by each registry entry (including
+        boundaries packed into one NPZ).
     motion_file : Path
         Combined motion NPZ (with ``motion_idxs`` added).
     terrain_npy_file : Path
@@ -180,12 +185,23 @@ def pull_paired_from_wandb_registry(
 
     for registry in registries:
         pairs = bundle_pairs(registry.directory)
-        motion_counts.append(len(pairs))
+        registry_clip_count = 0
         for motion, terrain, obj in pairs:
+            with np.load(motion, allow_pickle=False) as archive:
+                frames = len(archive["joint_pos"])
+                if "motion_ends" in archive:
+                    ends = archive["motion_ends"]
+                    if ends.shape != (frames,) or not frames or not ends[-1]:
+                        raise ValueError(f"Invalid motion boundaries: {motion}")
+                    clip_count = int(np.count_nonzero(ends))
+                else:
+                    clip_count = 1
+            registry_clip_count += clip_count
             motion_files.append(motion)
-            terrain_npy_files.append(terrain)
+            terrain_npy_files.extend([terrain] * clip_count)
             if obj is not None:
                 terrain_obj_files.append(obj)
+        motion_counts.append(registry_clip_count)
 
     # Combine motion NPZ files
     motion_file = combine_motions(motion_files)
