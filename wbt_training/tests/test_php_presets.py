@@ -36,6 +36,7 @@ PHP_PRESETS = (
 PHP_CHECKPOINT_PATHS = (
     experiment.t2_wbt_terrain_ref.robot.control.implicit_actuator_builder,
     "wbt_training.config_values.t2_training.T2RsD435iConfig",
+    "wbt_training.config_values.t2_training:stand_still",
     "wbt_training.config_values.robot_config:build_g1_implicit_actuators",
     "wbt_training.config_values.terrain:height_scan",
     "wbt_training.config_values.terrain:apply_terrain_preprocess",
@@ -230,6 +231,9 @@ def test_t2_anatomy_and_wrist_action_space(robot):
                      "dof_effort_limit_list", "dof_armature_list", "dof_joint_friction_list"):
             assert len(getattr(robot, name)) == robot.actions_dim
     camera = T2RsD435iConfig()
+    assert (camera.width, camera.height) == (544, 448)
+    assert (camera.crop_top, camera.crop_bottom, camera.crop_left, camera.crop_right) == (0, 0, 0, 0)
+    assert camera.intrinsics == (208.71294, 208.88338, 272.0, 224.0)
     assert set(camera.base_link_frame.values()) <= set(robot.body_names)
     assert set(camera.ray_cast_bodies) <= set(robot.body_names)
     assert {"left_hand_ee_link", "right_hand_ee_link"} <= set(camera.ray_cast_bodies)
@@ -307,22 +311,33 @@ def test_t2_preserves_default_php_training_recipe():
     ):
         assert asdict(t2.algo) == asdict(g1.algo)
         assert asdict(t2.curriculum) == asdict(g1.curriculum)
-        # T2 adds only Booster's mass/inertia scaling to PHP's randomization.
+        # Check T2-specific randomization, then compare the remaining PHP defaults.
         setup_terms = dict(t2.randomization.setup_terms)
         mass = setup_terms.pop("randomize_mass_startup")
         assert mass.func == "holosoma.managers.randomization.terms.locomotion:randomize_mass_startup"
         assert mass.params == {
-            "link_mass_range": [0.95, 1.05],
+            "link_mass_range": [0.95, 1.15],
             "enable_base_mass": False,
             "recompute_inertia": True,
         }
         assert t2.robot.randomize_link_body_names == t2.robot.body_names
+        if "teacher_obs" in t2.observation.groups:
+            push = setup_terms["push_randomizer_state"]
+            baseline = g1.randomization.setup_terms["push_randomizer_state"]
+            assert push == replace(
+                baseline, params={**baseline.params, "max_push_vel": [0.5, 0.5, 0.2, 0.52, 0.52, 0.1]}
+            )
+            setup_terms["push_randomizer_state"] = baseline
         assert replace(t2.randomization, setup_terms=setup_terms) == g1.randomization
         assert asdict(replace(t2.training, name=g1.training.name)) == asdict(g1.training)
         g1_motion = g1.command.setup_terms["motion_command"].params["motion_config"]
         t2_motion = t2.command.setup_terms["motion_command"].params["motion_config"]
         assert asdict(t2_motion.noise_to_initial_pose) == asdict(g1_motion.noise_to_initial_pose)
         if "teacher_obs" in t2.observation.groups:
+            depth = t2.observation.groups["depth_camera"].terms["depth_cam"]
+            assert depth.params["resize"] == (58, 87)
+            assert depth.params["depth_scale_range"] == (0.88, 1.12)
+            assert "depth_scale_range" not in g1.observation.groups["depth_camera"].terms["depth_cam"].params
             g1_routing = g1.observation.groups["teacher_obs"].terms["which_motion"]
             t2_routing = t2.observation.groups["teacher_obs"].terms["which_motion"]
             expected_params = dict(g1_routing.params)

@@ -15,6 +15,17 @@ ends and defaults to 31 actuated joints with movable wrists. Set
 `T2_LOCK_WRISTS=1` for the 25-joint fixed-wrist variant. The student launcher defaults to
 distillation + PPO (`FINETUNE=1`). Training reads motion NPZ and terrain files.
 
+For the configured server environment, edit data and training settings in
+[`train.sh`](../train.sh), and cluster resources in [`kmctrl-task.sh`](../kmctrl-task.sh).
+The scripts train a fresh student with six frozen teachers and 32,768 environments
+across four GPUs. Set `PHP_JOB_NAME` to a unique name for each new run.
+
+```bash
+bash train.sh                 # Run training directly
+bash kmctrl-task.sh --dry-run # Validate the cluster submission
+bash kmctrl-task.sh           # Submit to pro6000-dexterous
+```
+
 After environment setup, generate the URDF, MJCF and camera meshes once:
 
 ```bash
@@ -52,11 +63,16 @@ New T2 runs use the motor calibration and delayed PD torque-speed envelope from
 [Booster train `83037fde`](https://github.com/BoosterRobotics/booster_train/tree/83037fde138c49cd8d6459a4b592538e6e979ffb):
 8 Hz / damping ratio 2, parallel waist/ankle conversion, and 0–8 physics-step
 command delay (0–40 ms at the default 5 ms timestep). The policy remains 50 Hz.
-PHP's unit action scale, reference data, default pose, rewards and distillation/PPO
-recipe are retained. T2 adds Booster's startup mass scaling (0.95–1.05 on all bodies,
-with matching inertia scaling) to PHP's domain randomization. The push interval is
-0.5–1.0 s. T2 link materials use friction 1,
+T2 retains PHP's unit action scale and scales body masses and inertias by
+0.95–1.15 at startup. The push interval is 0.5–1.0 s. T2 link materials use friction 1,
 restitution 0, and `multiply` for both combine modes, matching Booster.
+
+T2 renders the full 544×448 depth image without cropping and resizes it to
+87×58 (width × height) with bicubic interpolation. Each environment samples
+one depth multiplier in [0.88, 1.12] per episode, applied before range clipping.
+During distillation + PPO, TensorBoard reports `Teacher/<slot_name>/samples`
+and `lost_ratio` across all GPUs. The ratio measures how often tracking errors
+mask supervision on states visited by the student.
 
 Evaluation and ONNX export use the saved robot configuration; legacy implicit-PD
 builders retain their original calibration. Training resumes and teacher-guided
@@ -76,8 +92,9 @@ CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   python -m pytest -q -p no:cacheprovider wbt_training/tests/test_t2_actuator.py
 ```
 
-Setup applies `holosoma_training.patch` for training fixes, TensorBoard logging,
-and calibrated camera intrinsics. Existing environments can apply it once with
+Setup applies `holosoma_training.patch` to the pinned Holosoma revision.
+If upgrading a previously patched checkout, reverse the old patch first.
+To apply the current patch manually on a clean checkout, run
 `git -C thirdparty/holosoma apply ../../wbt_training/holosoma_training.patch`.
 
 ## Setup
@@ -120,7 +137,7 @@ output directory.
 ## Example motion/terrain datasets
 
 Use these prepared datasets to **skip motion matching and start teacher training**.
-They contain the motion/terrain pairs used by the current five-teacher training setup:
+They contain motion/terrain pairs for the five original skills:
 locomotion, low- and high-speed step, and low- and high-speed climb-76.
 
 The bundles are available in the [training-motion-examples-v1 release](https://github.com/amazon-far/php_parkour/releases/tag/training-motion-examples-v1).

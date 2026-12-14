@@ -34,7 +34,8 @@ from __future__ import annotations
 
 import functools
 import sys
-from typing import Callable
+from pathlib import Path
+from typing import Any, Callable
 
 import torch
 
@@ -186,6 +187,49 @@ class PhpDistillationPPO(_ExportOnSaveMixin, DistillationPPO):
                 RoutingColumnDepthStudentTeacherCritic, self.env
             ),
         )
+        self._teacher_counts = torch.zeros(
+            (2, self.num_teachers), dtype=torch.long, device=self.device
+        )
+        # Registry order is teacher order. Prefix the slot to disambiguate names.
+        registry = getattr(getattr(self.env, "training_config", None), "registry_name", "")
+        registries = [entry.strip() for entry in registry.split(",")] if registry else []
+        self._teacher_log_names = [
+            f"{i}_{Path(registries[i].rstrip('/')).name.replace(':', '_')}"
+            if len(registries) == self.num_teachers
+            else f"teacher_{i}"
+            for i in range(self.num_teachers)
+        ]
+
+    def _record_teacher_stats(self, teacher_obs: torch.Tensor) -> None:
+        """Count actual rollout samples, not optimization minibatch reuse.
+
+        A lost expert means supervision is masked on the current visited state;
+        it is not a failure measured in an independent teacher rollout.
+        """
+        cmd = self.env.command_manager.get_state("motion_command")
+        teacher_id = cmd.motion.motion_idxs[cmd.time_steps].long().flatten()
+        lost = (teacher_obs[:, self.policy.routing_column] < 0).long()
+        self._teacher_counts[0].scatter_add_(0, teacher_id, torch.ones_like(teacher_id))
+        self._teacher_counts[1].scatter_add_(0, teacher_id, lost)
+
+    def _rollout_step(self, obs_dict: dict[str, Any]) -> dict[str, Any]:
+        self._teacher_counts.zero_()
+        obs_dict = super()._rollout_step(obs_dict)
+        # Every rank participates here; _post_epoch_logging only runs on rank 0.
+        if self.is_multi_gpu:
+            torch.distributed.all_reduce(self._teacher_counts, op=torch.distributed.ReduceOp.SUM)
+        return obs_dict
+
+    def _get_extra_log_dicts(self) -> dict[str, dict[str, float]]:
+        metrics = super()._get_extra_log_dicts()
+        total, lost = self._teacher_counts.cpu().tolist()
+        teacher_metrics = {}
+        for i, name in enumerate(self._teacher_log_names):
+            teacher_metrics[f"{name}/samples"] = total[i]
+            if total[i]:
+                teacher_metrics[f"{name}/lost_ratio"] = lost[i] / total[i]
+        metrics["Teacher"] = teacher_metrics
+        return metrics
 
     def _dagger_loss_per_sample(
         self, student_mean: torch.Tensor, teacher_actions: torch.Tensor

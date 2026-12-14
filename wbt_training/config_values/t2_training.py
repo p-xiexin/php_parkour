@@ -37,11 +37,13 @@ from wbt_training.config_values.terrain import (
 
 
 class T2RsD435iConfig(RsD435iConfig):
-    """Virtual front camera; shared by training and MuJoCo deployment."""
+    """T2 training depth camera with measured rectified intrinsics."""
 
     # Measured rectified depth: 544x448, K=(208.71294, 208.88338, 272, 224), D=[].
-    # Preserve the full field of view at the existing ray sampling resolution.
-    intrinsics = (208.71294 * 106 / 544, 208.88338 * 60 / 448, 53.0, 30.0)
+    # Render the full sensor image; the depth observation term resizes to 58x87.
+    width, height = 544, 448
+    crop_top = crop_bottom = crop_left = crop_right = 0
+    intrinsics = (208.71294, 208.88338, 272.0, 224.0)
     horizontal_fov_deg = 105.0  # Diagnostic only; ray generation uses K above.
     asset_meshes_root = str(T2_ASSET_DIR / "depth_meshes")
     # Approximate left lens from official head STL; not factory optical calibration.
@@ -129,7 +131,7 @@ t2_terrain_randomization = replace(
         "randomize_mass_startup": RandomizationTermCfg(
             func="holosoma.managers.randomization.terms.locomotion:randomize_mass_startup",
             params={
-                "link_mass_range": [0.95, 1.05],
+                "link_mass_range": [0.95, 1.15],
                 "enable_base_mass": False,
                 "recompute_inertia": True,
             },
@@ -243,6 +245,7 @@ t2_distill_observation = ObservationManagerCfg(
                     params={
                         **WBT_DEPTH_PARAMS,
                         "camera_sensor_cfg": "wbt_training.config_values.t2_training.T2RsD435iConfig",
+                        "depth_scale_range": (0.88, 1.12),
                     },
                 ),
             },

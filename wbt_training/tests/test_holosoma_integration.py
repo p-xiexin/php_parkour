@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from holosoma.agents.distillation_ppo.distillation_ppo import DistillationPPO
+from holosoma.agents.modules.logging_utils import LoggingHelper
 from holosoma.agents.ppo.ppo import PPO
 from holosoma.config_types.algo import (
     DistillationConfig,
@@ -23,6 +25,7 @@ from holosoma.managers.randomization.terms.locomotion import PushRandomizerState
 from holosoma.managers.utils import resolve_callable
 from holosoma.utils.sampler import STAGE_SETUP, TermSampler
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+from torch.utils.tensorboard import SummaryWriter
 
 from wbt_training.config_values.terrain import (
     g1_29dof_wbt_terrain_termination,
@@ -231,6 +234,132 @@ def test_core_gated_update_uses_php_expert_lost_mask():
     torch.testing.assert_close(
         algo.policy.student[-1].bias.grad, torch.tensor([-2.0 / 3.0])
     )
+
+
+def _teacher_stats_command(algo, frame_indices=(1, 3, 2)):
+    command = SimpleNamespace(
+        motion=SimpleNamespace(motion_idxs=torch.tensor([1, 0, 0, 1])),
+        time_steps=torch.tensor(frame_indices),
+    )
+    algo.env.command_manager = SimpleNamespace(get_state=lambda name: command)
+    return command
+
+
+def test_teacher_stats_record_original_slot_before_environment_step():
+    algo = build_algo(PhpDistillationPPO)
+    command = _teacher_stats_command(algo)
+    assert algo._teacher_counts.dtype == torch.int64
+    assert algo._teacher_counts.shape == (2, 2)
+    assert algo._teacher_counts.device.type == "cpu"
+
+    # Even a valid teacher can output all zeros: routing alone defines lost.
+    with torch.no_grad():
+        for parameter in algo.policy.teachers.parameters():
+            parameter.zero_()
+    algo.policy.set_loaded_teachers([True, True])
+    algo.env.observations["which_motion"][:] = torch.tensor([[0.0], [-1.0], [-1.0]])
+    teacher_obs = algo.env.observation_manager.compute_group("teacher_obs")
+    assert torch.count_nonzero(algo.policy.teacher_act(teacher_obs)) == 0
+    actor_obs = torch.zeros(3, 2)
+    algo._extract_groups = lambda obs: (
+        actor_obs, teacher_obs, actor_obs, torch.zeros(3, 58, 87)
+    )
+    algo._get_ppo_gate = lambda: torch.ones(3)
+    algo._update_ppo_gate_stats = lambda *args: None
+    algo._warmup_active = False
+    algo.is_multi_gpu = False
+
+    class FirstStepReached(Exception):
+        pass
+
+    def step(actions):
+        # Execute the real core rollout up to env.step, then avoid simulation.
+        torch.testing.assert_close(algo._teacher_counts, torch.tensor([[2, 1], [1, 1]]))
+        command.time_steps[:] = torch.tensor([0, 1, 0])
+        raise FirstStepReached
+
+    algo.env.step = step
+    with pytest.raises(FirstStepReached):
+        algo._rollout_step({})
+    torch.testing.assert_close(algo._teacher_counts, torch.tensor([[2, 1], [1, 1]]))
+
+
+def test_teacher_stats_omit_unsampled_ratio_and_preserve_policy_lr_logs(tmp_path):
+    algo = build_algo(PhpDistillationPPO)
+    _teacher_stats_command(algo, frame_indices=(1, 1, 2))
+    algo.env.observations["which_motion"][:] = torch.tensor([[0.0], [-1.0], [0.0]])
+    algo._record_teacher_stats(algo.env.observation_manager.compute_group("teacher_obs"))
+    algo.ppo_coef = 0.4
+    algo.learning_rate = 0.001
+    algo._STD_GROUP_IDX = 3
+    algo.optimizer = SimpleNamespace(
+        param_groups=[{"lr": 0.001}, {"lr": 0.001}, {"lr": 0.001}, {"lr": 0.0002}]
+    )
+
+    metrics = algo._get_extra_log_dicts()
+    assert metrics["Teacher"] == {
+        "teacher_0/samples": 3,
+        "teacher_0/lost_ratio": pytest.approx(1 / 3),
+        "teacher_1/samples": 0,
+    }
+    assert metrics["Policy"]["ppo_coef"] == 0.4
+    assert metrics["Policy"]["mean_noise_std"] == pytest.approx(0.0123)
+    assert metrics["LR"] == {"student_critic_lr": 0.001, "std_lr": 0.0002}
+
+    with SummaryWriter(str(tmp_path)) as writer:
+        helper = LoggingHelper(writer, tmp_path, 3, 1, 1)
+        helper._logging_to_writer(7, {}, {}, metrics, 1, {})
+        writer.flush()
+    events = EventAccumulator(str(tmp_path)).Reload()
+    assert events.Scalars("Teacher/teacher_0/samples")[0].value == 3
+    lost = events.Scalars("Teacher/teacher_0/lost_ratio")[0]
+    assert lost.step == 7
+    assert lost.value == pytest.approx(1 / 3)
+    assert events.Scalars("Teacher/teacher_1/samples")[0].value == 0
+    assert "Teacher/teacher_1/lost_ratio" not in events.Tags()["scalars"]
+    assert events.Scalars("Policy/ppo_coef")[0].value == pytest.approx(0.4)
+    assert events.Scalars("LR/std_lr")[0].value == pytest.approx(0.0002)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_teacher_stats_reset_each_rollout_and_reduce_counts_on_every_rank(monkeypatch, rank):
+    algo = build_algo(PhpDistillationPPO)
+    _teacher_stats_command(algo)
+    algo.env.observations["which_motion"][:] = torch.tensor([[0.0], [-1.0], [-1.0]])
+    teacher_obs = algo.env.observation_manager.compute_group("teacher_obs")
+    algo.is_multi_gpu = True
+    algo.gpu_global_rank = rank
+    algo.gpu_world_size = 2
+    algo.is_main_process = rank == 0
+    algo._teacher_counts.fill_(99)
+    next_obs = {"next": torch.tensor([1.0])}
+    reductions = []
+
+    def core_rollout(self, obs_dict):
+        assert torch.count_nonzero(self._teacher_counts) == 0
+        self._record_teacher_stats(obs_dict["teacher_obs"])
+        return next_obs
+
+    def all_reduce(counts, op):
+        assert op == torch.distributed.ReduceOp.SUM
+        assert counts.dtype == torch.int64
+        torch.testing.assert_close(counts, torch.tensor([[2, 1], [1, 1]]))
+        reductions.append(rank)
+        # Unequal rank sample counts distinguish sum-then-divide from mean ratios.
+        counts.add_(torch.tensor([[8, 3], [1, 0]]))
+
+    monkeypatch.setattr(DistillationPPO, "_rollout_step", core_rollout)
+    monkeypatch.setattr(DistillationPPO, "_get_extra_log_dicts", lambda self: {})
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    for _ in range(2):
+        assert algo._rollout_step({"teacher_obs": teacher_obs}) is next_obs
+        assert algo._get_extra_log_dicts()["Teacher"] == {
+            "teacher_0/samples": 10,
+            "teacher_0/lost_ratio": pytest.approx(0.2),
+            "teacher_1/samples": 4,
+            "teacher_1/lost_ratio": pytest.approx(0.25),
+        }
+    assert reductions == [rank, rank]
 
 
 @pytest.mark.parametrize("axis", [0, 1, 2])

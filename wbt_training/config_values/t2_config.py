@@ -159,6 +159,15 @@ T2_JOINT_LIMITS = {
     "right_ankle_roll_joint": (-0.314159265, 0.314159265),
 }
 
+# Joint-side equivalent actuator inertia (kg*m^2), not link/body inertia.
+# Official source (motor values + parallel-joint ratios):
+# https://github.com/BoosterRobotics/booster_train/blob/83037fde138c49cd8d6459a4b592538e6e979ffb/source/booster_train/booster_train/assets/robots/actuator.py
+# Joint assignments: booster_t2.py in the same directory.
+# B4522-35: head/wrists (0.007209); B6030-24: shoulder pitch (0.017);
+# B6025-24: shoulder roll/elbows (0.0137); B7629-22: waist yaw/hips/knees (0.0281).
+# Waist/ankle pitch and roll use B6025-24 with the official parallel wrapper.
+# Its armature_ratio is already an inertia multiplier (pitch index 0, roll 1):
+# multiply once, do not square it or apply another gear-ratio conversion.
 T2_ARMATURE = {
     "aa_head_yaw_joint": 0.007209,
     "head_pitch_joint": 0.007209,
@@ -176,6 +185,7 @@ T2_ARMATURE = {
     "right_wrist_pitch_joint": 0.007209,
     "right_wrist_yaw_joint": 0.007209,
     "right_wrist_roll_joint": 0.007209,
+    # BoosterT2WaistParaWrapperCfg.armature_ratio (pitch, roll).
     "waist_pitch_joint": 0.0137 * 2.884254,
     "waist_roll_joint": 0.0137 * 3.825669,
     "waist_yaw_joint": 0.0281,
@@ -183,6 +193,7 @@ T2_ARMATURE = {
     "left_hip_roll_joint": 0.0281,
     "left_hip_yaw_joint": 0.0281,
     "left_knee_pitch_joint": 0.0281,
+    # BoosterT2AnkleParaWrapperCfg.armature_ratio (pitch, roll), both ankles.
     "left_ankle_pitch_joint": 0.0137 * 2.620008,
     "left_ankle_roll_joint": 0.0137 * 0.9734019,
     "right_hip_pitch_joint": 0.0281,
@@ -264,6 +275,12 @@ _MOTOR_SPEEDS = {
 T2_VELOCITY_LIMITS = {name: speed * math.tau / 60 for name, (speed, _) in _MOTOR_SPEEDS.items()}
 T2_KNEE_VELOCITIES = {name: knee * math.tau / 60 for name, (_, knee) in _MOTOR_SPEEDS.items()}
 
+# Official T2 motor classes and both parallel wrappers override the generic
+# BoosterJointCfg default of 10 Hz with 8 Hz; damping_ratio remains 2.0.
+# omega_n is in rad/s: Kp = J_eq * omega_n^2, Kd = 2 * zeta * J_eq * omega_n.
+# Use the already transformed T2_ARMATURE for simulation PD, as the official
+# ParallelJointWrapperCfg does before computing gains. This design zeta is not
+# the full robot's effective damping ratio (link inertia/contact also matter).
 _NATURAL_FREQ = 8.0 * math.tau
 _DAMPING_RATIO = 2.0
 _STIFFNESS = {name: armature * _NATURAL_FREQ**2 for name, armature in T2_ARMATURE.items()}

@@ -16,7 +16,7 @@ index 5bf2a71..effaac7 100644
              self.writer,
              self.log_dir,
 diff --git a/src/holosoma/holosoma/agents/distillation_ppo/distillation_ppo.py b/src/holosoma/holosoma/agents/distillation_ppo/distillation_ppo.py
-index 0982728..8138d5c 100644
+index 0982728..d8adb3d 100644
 --- a/src/holosoma/holosoma/agents/distillation_ppo/distillation_ppo.py
 +++ b/src/holosoma/holosoma/agents/distillation_ppo/distillation_ppo.py
 @@ -120,7 +120,11 @@ class DistillationPPO(BaseAlgo):
@@ -32,6 +32,49 @@ index 0982728..8138d5c 100644
          self.logging_helper = LoggingHelper(
              self.writer,
              self.log_dir,
+@@ -401,6 +405,7 @@ class DistillationPPO(BaseAlgo):
+                 actions = self.policy.act({"actor_obs": actor_obs, "depth_obs": depth_obs})
+                 values = self.policy.evaluate({"critic_obs": critic_obs}).detach()
+                 teacher_actions = self.policy.teacher_act(teacher_obs).detach()
++                self._record_teacher_stats(teacher_obs)
+
+                 actions_log_prob = self.policy.get_actions_log_prob(actions).detach().unsqueeze(1)
+                 action_mean = self.policy.action_mean.detach()
+@@ -473,6 +478,9 @@ class DistillationPPO(BaseAlgo):
+
+         return obs_dict
+
++    def _record_teacher_stats(self, teacher_obs: torch.Tensor) -> None:
++        """Optional sampling-only diagnostics, before stepping or resetting the env."""
++
+     def _compute_returns_and_advantages(
+         self,
+         last_values: torch.Tensor,
+@@ -831,8 +839,9 @@ class DistillationPPO(BaseAlgo):
+
+     # ------------------------------------------------------------------- logging
+
+-    def _post_epoch_logging(self, it: int, loss_dict: dict[str, float]) -> None:
+-        extra_log_dicts = {
++    def _get_extra_log_dicts(self) -> dict[str, dict[str, float]]:
++        """Extra metrics shared by the console and TensorBoard logger."""
++        return {
+             "Policy": {
+                 "mean_noise_std": self.policy.std.mean().item(),
+                 "ppo_coef": self.ppo_coef,
+@@ -842,7 +851,11 @@ class DistillationPPO(BaseAlgo):
+                 "std_lr": self.optimizer.param_groups[self._STD_GROUP_IDX]["lr"],
+             },
+         }
+-        self.logging_helper.post_epoch_logging(it=it, loss_dict=loss_dict, extra_log_dicts=extra_log_dicts)
++
++    def _post_epoch_logging(self, it: int, loss_dict: dict[str, float]) -> None:
++        self.logging_helper.post_epoch_logging(
++            it=it, loss_dict=loss_dict, extra_log_dicts=self._get_extra_log_dicts()
++        )
+
+     # ---------------------------------------------------------- save/load/teacher
+
 diff --git a/src/holosoma/holosoma/agents/modules/logging_utils.py b/src/holosoma/holosoma/agents/modules/logging_utils.py
 index b4d5ced..a8e7d87 100644
 --- a/src/holosoma/holosoma/agents/modules/logging_utils.py
@@ -109,12 +152,37 @@ index 2c34cf4..713f711 100644
          self.need_to_refresh_envs[env_ids] = True
          self.episode_length_buf[env_ids] = 0
 diff --git a/src/holosoma/holosoma/managers/observation/terms/depth.py b/src/holosoma/holosoma/managers/observation/terms/depth.py
-index 9364adf..9a88e8e 100644
+index 9364adf..fa2042b 100644
 --- a/src/holosoma/holosoma/managers/observation/terms/depth.py
 +++ b/src/holosoma/holosoma/managers/observation/terms/depth.py
-@@ -91,14 +91,13 @@ class WarpDepthImageObsTerm(ObservationTermBase):
-         else:
-             assert self.latency_frame < self.buffer_len, "Latency frame must be less than buffer length"
+@@ -48,6 +48,10 @@ class WarpDepthImageObsTerm(ObservationTermBase):
+         The crop itself comes from ``camera_sensor_cfg.crop_{top,bottom,left,right}``.
+     enable_holes : bool
+         Whether to punch Perlin-noise holes into the depth image.
++    depth_scale_range : tuple[float, float]
++        Uniform multiplicative depth bias, sampled per environment at creation
++        and episode reset, then held fixed. Applied before range clipping.
++        Defaults to (1.0, 1.0), which leaves depth and the RNG unchanged.
+     terrain_mesh_vertices, terrain_mesh_faces : numpy array
+         The ground mesh the camera rays cast against. Plumbed in by the terrain
+         preprocess hook at config-build time; both must be non-None when the
+@@ -60,6 +64,15 @@ class WarpDepthImageObsTerm(ObservationTermBase):
+
+         self.num_envs = env.num_envs
+         self.device = env.device
++        self.depth_scale_range = tuple(float(v) for v in params.get("depth_scale_range", (1.0, 1.0)))
++        if (
++            len(self.depth_scale_range) != 2
++            or not np.isfinite(self.depth_scale_range).all()
++            or not 0 < self.depth_scale_range[0] <= self.depth_scale_range[1]
++        ):
++            raise ValueError("depth_scale_range must contain two finite positive ordered bounds")
++        self.depth_scale = torch.ones(self.num_envs, device=self.device)
++        self._resample_depth_scale()
+
+         latency_frame_param = params["latency_frame"]
+         self.latency_frame_range: Any
+@@ -93,10 +106,9 @@ class WarpDepthImageObsTerm(ObservationTermBase):
 
          # NOTE: command_manager is constructed *after* observation_manager in
          # BaseTask.__init__, so we cannot resolve the motion command here. Defer
@@ -126,11 +194,28 @@ index 9364adf..9a88e8e 100644
 
          self._init_camera(cfg, env)
 
-         # Perlin hole generator — generate at 64x96 then interp to (H, W) to
-         # keep perlin periodicity independent of the CNN resolution.
-@@ -195,11 +194,10 @@ class WarpDepthImageObsTerm(ObservationTermBase):
-         if self.command is None:
-             raise ValueError(
+@@ -182,7 +194,20 @@ class WarpDepthImageObsTerm(ObservationTermBase):
+                 f"{camera_sensor_cfg.height}x{camera_sensor_cfg.width} image."
+             )
+
++    def _resample_depth_scale(self, env_ids: torch.Tensor | None = None) -> None:
++        count = self.num_envs if env_ids is None else len(env_ids)
++        if count == 0:
++            return
++        low, high = self.depth_scale_range
++        values = self.depth_scale.new_empty(count)
++        if low == high:
++            values.fill_(low)
++        else:
++            values.uniform_(low, high)
++        self.depth_scale[slice(None) if env_ids is None else env_ids] = values
++
+     def reset(self, env_ids: torch.Tensor | None = None) -> None:
++        self._resample_depth_scale(env_ids)
+         if env_ids is None:
+             env_ids = torch.arange(0, self.num_envs, device=self.device)
+         self.reset_episodes[:] = False
+@@ -197,7 +222,6 @@ class WarpDepthImageObsTerm(ObservationTermBase):
                  f"WarpDepthImageObsTerm requires a stateful command "
                  f"'{self._command_name}'; got None from command_manager.get_state()."
              )
@@ -138,11 +223,7 @@ index 9364adf..9a88e8e 100644
 
      def __call__(self, env: Any, *, modify_history: bool = True, **kwargs: Any) -> torch.Tensor:
          if not modify_history:
-             return self._cached_output.to(env.device)
-
-@@ -207,15 +205,12 @@ class WarpDepthImageObsTerm(ObservationTermBase):
-         depth_images = self._get_depth_images(env)
-         processed_images = self._process_depth_images(depth_images, env_ids=slice(None))
+@@ -209,11 +233,8 @@ class WarpDepthImageObsTerm(ObservationTermBase):
          self.depth_buffer[:, :-1] = self.depth_buffer[:, 1:].clone()
          self.depth_buffer[:, -1] = processed_images.to(self.device)
 
@@ -156,15 +237,136 @@ index 9364adf..9a88e8e 100644
          if reset_idxs.any():
              # Fill every buffer slot of a resetting env with the current frame.
              # The source is expanded to the destination shape explicitly rather
-             # than relying on broadcast: under
-             # ``torch.use_deterministic_algorithms(True)`` boolean-mask
+@@ -269,9 +290,10 @@ class WarpDepthImageObsTerm(ObservationTermBase):
+             ),
+         )
+
+-        depth_images = self.camera_sensor.capture()  # (num_cameras, num_envs, H, W)
+-        depth_images = torch.clamp(depth_images, min=self.clipping_range[0], max=self.clipping_range[1])
+-        return depth_images[:, 0]  # first (only) camera
++        depth_images = self.camera_sensor.capture()[:, 0]  # (num_envs, H, W), first camera
++        if self.depth_scale_range != (1.0, 1.0):
++            depth_images = depth_images * self.depth_scale[:, None, None]
++        return torch.clamp(depth_images, min=self.clipping_range[0], max=self.clipping_range[1])
+
+     def _process_depth_images(
+         self, depth_images: torch.Tensor, env_ids: torch.Tensor | slice | None = None
+diff --git a/src/holosoma/holosoma/managers/observation/tests/test_depth_obs_term.py b/src/holosoma/holosoma/managers/observation/tests/test_depth_obs_term.py
+index 0875eba..480177c 100644
+--- a/src/holosoma/holosoma/managers/observation/tests/test_depth_obs_term.py
++++ b/src/holosoma/holosoma/managers/observation/tests/test_depth_obs_term.py
+@@ -1,7 +1,10 @@
+ from __future__ import annotations
+
++from types import SimpleNamespace
++
+ import pytest
+
++from holosoma.managers.observation.terms import depth as depth_module
+ from holosoma.managers.observation.terms.depth import WarpDepthImageObsTerm
+ from holosoma.sensors.warp.camera_config.d435i_depth_config import G1FlatRsD435iConfig
+ from holosoma.utils.safe_torch_import import torch
+@@ -36,3 +39,86 @@ def test_zero_crop_keeps_full_image() -> None:
+     image = torch.arange(12).reshape(1, 3, 4)
+
+     torch.testing.assert_close(term._crop_depth_images(image), image)
++
++
++def _scaled_depth_term(monkeypatch, scale_range=None):
++    # Keep the real term lifecycle, capture handling and delay buffer; no renderer.
++    monkeypatch.setattr(WarpDepthImageObsTerm, "_init_camera", lambda *args: None)
++    monkeypatch.setattr(depth_module, "InfiniteFractalPerlin3D", lambda *args, **kwargs: None)
++    command = SimpleNamespace(motion_end_reset=torch.zeros(2, dtype=torch.bool))
++    body_data = SimpleNamespace(
++        body_pos_w=torch.zeros(2, 1, 3),
++        body_quat_w=torch.tensor([[[1., 0., 0., 0.]]]).repeat(2, 1, 1),
++    )
++    env = SimpleNamespace(
++        num_envs=2,
++        device="cpu",
++        simulator=SimpleNamespace(_robot=SimpleNamespace(data=body_data)),
++        command_manager=SimpleNamespace(get_state=lambda name: command),
++    )
++    params = dict(latency_frame=2, buffer_len=3, resize=(1, 4), command_name="motion_command")
++    if scale_range is not None:
++        params["depth_scale_range"] = scale_range
++    term = WarpDepthImageObsTerm(SimpleNamespace(params=params), env)
++    raw = torch.tensor([.28, 1., 2.9, 1000.]).reshape(1, 1, 1, 4).repeat(2, 1, 1, 1)
++    identity = torch.tensor([[[0., 0., 0., 1.]]]).repeat(2, 1, 1)
++    term.camera_sensor = SimpleNamespace(
++        is_dyna_mesh=False, capture=lambda: raw,
++        camera_sensor_position=torch.zeros(2, 1, 3),
++        camera_sensor_orientation=identity.clone(),
++        camera_sensor_local_position=torch.zeros(2, 1, 3),
++        camera_sensor_local_orientation=identity.clone(),
++        camera_sensor_data_frame_quat=identity.clone(),
++    )
++    term.camera_sensors_base_link_indices = [0]
++    term.clipping_range = (.3, 3.)
++    term._process_depth_images = lambda image, env_ids=None: image
++    return term, env, raw
++
++
++def test_depth_scale_is_fixed_until_selected_episode_reset(monkeypatch):
++    term, env, _ = _scaled_depth_term(monkeypatch, (.88, 1.12))
++    initial = term.depth_scale.clone()
++    assert ((initial >= .88) & (initial <= 1.12)).all()
++    # A sentinel outside the range makes the resampling check deterministic.
++    term.depth_scale[1] = 0.0
++    term.reset(torch.tensor([1]))
++    assert term.depth_scale[0] == initial[0]
++    assert .88 <= term.depth_scale[1] <= 1.12
++    expected = term._get_depth_images(env)
++    output = term(env)
++    # A new episode cannot read delayed images carrying the preceding scale.
++    torch.testing.assert_close(output[1], expected[1])
++    torch.testing.assert_close(term.depth_buffer[1], expected[1].expand(3, -1, -1))
++    scales = term.depth_scale.clone()
++    term.command.motion_end_reset[:] = True
++    for _ in range(3):
++        term(env)
++        term(env, modify_history=False)
++    torch.testing.assert_close(term.depth_scale, scales)
++
++
++def test_empty_reset_and_disabled_depth_scale_preserve_rng(monkeypatch):
++    term, _, _ = _scaled_depth_term(monkeypatch, (.88, 1.12))
++    before = term.depth_scale.clone()
++    rng = torch.random.get_rng_state().clone()
++    term.reset(torch.empty(0, dtype=torch.long))
++    assert torch.equal(torch.random.get_rng_state(), rng)
++    torch.testing.assert_close(term.depth_scale, before)
++    default, _, _ = _scaled_depth_term(monkeypatch)
++    rng = torch.random.get_rng_state().clone()
++    default.reset()
++    assert torch.equal(torch.random.get_rng_state(), rng)
++    torch.testing.assert_close(default.depth_scale, torch.ones(2))
++
++
++def test_depth_scale_precedes_clipping_without_mutating_capture(monkeypatch):
++    term, env, raw = _scaled_depth_term(monkeypatch, (.88, 1.12))
++    term.depth_scale[:] = torch.tensor([.88, 1.12])
++    original = raw.clone()
++    output = term._get_depth_images(env)
++    torch.testing.assert_close(output, torch.tensor([
++        [[.3, .88, 2.552, 3.]],
++        [[.3136, 1.12, 3., 3.]],
++    ]))
++    torch.testing.assert_close(raw, original)
 diff --git a/src/holosoma/holosoma/managers/observation/tests/test_stateful_history_control.py b/src/holosoma/holosoma/managers/observation/tests/test_stateful_history_control.py
-index 945ddcc..b9d4114 100644
+index 945ddcc..51d0485 100644
 --- a/src/holosoma/holosoma/managers/observation/tests/test_stateful_history_control.py
 +++ b/src/holosoma/holosoma/managers/observation/tests/test_stateful_history_control.py
-@@ -120,11 +120,10 @@ def _depth_term_for_buffer_test(*, latency_frame: int | tuple[int, int]) -> tupl
-     term._cached_output = torch.zeros(2, 1, 2)
-     term.reset_episodes = torch.tensor([False, True])
+@@ -113,6 +113,8 @@ def _depth_term_for_buffer_test(*, latency_frame: int | tuple[int, int]) -> tupl
+     term = object.__new__(WarpDepthImageObsTerm)
+     term.num_envs = 2
+     term.device = "cpu"
++    term.depth_scale_range = (1.0, 1.0)
++    term.depth_scale = torch.ones(2)
+     term.buffer_len = 3
+     term.latency_frame_range = latency_frame if isinstance(latency_frame, tuple) else None
+     term.latency_frame = None if term.latency_frame_range is not None else latency_frame
+@@ -122,7 +124,6 @@ def _depth_term_for_buffer_test(*, latency_frame: int | tuple[int, int]) -> tupl
      term.command = types.SimpleNamespace(
          time_steps=torch.tensor([2, 4]), motion_end_reset=torch.tensor([False, False])
      )
@@ -172,11 +374,7 @@ index 945ddcc..b9d4114 100644
      term._ensure_command_resolved = lambda env: None  # type: ignore[method-assign]  # noqa: ARG005
      frame = torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]])
      term._get_depth_images = lambda env: frame  # type: ignore[method-assign]  # noqa: ARG005
-     # `env_ids` must keep its name: the term passes it as a keyword argument.
-     term._process_depth_images = lambda depth_images, env_ids=None: depth_images  # type: ignore[method-assign]  # noqa: ARG005
-@@ -221,33 +220,19 @@ def test_empty_reset_after_reset_all_clears_pending_flush_like_compat() -> None:
-     assert torch.equal(output, torch.full_like(frame, -1.0))
-     assert torch.equal(term.depth_buffer[:, -1], frame)
+@@ -223,29 +224,15 @@ def test_empty_reset_after_reset_all_clears_pending_flush_like_compat() -> None:
      assert not term.reset_episodes.any()
 
 
@@ -210,8 +408,6 @@ index 945ddcc..b9d4114 100644
 
      output = term(env, modify_history=True)
 
-     assert torch.equal(output[0], torch.full_like(frame[0], -1.0))
-     assert all(torch.equal(term.depth_buffer[1, i], frame[1]) for i in range(term.buffer_len))
 diff --git a/src/holosoma/holosoma/managers/randomization/terms/locomotion.py b/src/holosoma/holosoma/managers/randomization/terms/locomotion.py
 index 3b9384c..e85caac 100644
 --- a/src/holosoma/holosoma/managers/randomization/terms/locomotion.py
