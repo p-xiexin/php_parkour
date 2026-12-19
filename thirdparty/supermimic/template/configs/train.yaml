@@ -1,0 +1,12 @@
+supermimic:
+  _target_:
+    thirdparty.supermimic.SuperMimic
+  horizon: 32
+  gamma: 0.99
+  lam: 0.95
+  v_max: null
+  critic_epochs: 2
+  critic_mini_batches: 4
+  max_grad_norm: 1.0
+  actor_clip_value: 0.1
+  compile: false

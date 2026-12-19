@@ -1,0 +1,78 @@
+run_name: ${now:%Y%m%d_%H%M%S}_g1-mimic-1gpu
+output: ${hydra:runtime.cwd}/work/supermimic/${run_name}
+
+holosoma:
+  preset: g1_wbt_terrain_ref_noscale
+  registry: >-
+    file://${oc.env:HOME}/.cache/php-parkour/motions-locomotion,
+    file://${oc.env:HOME}/.cache/php-parkour/motions-low-step,
+    file://${oc.env:HOME}/.cache/php-parkour/motions-high-step,
+    file://${oc.env:HOME}/.cache/php-parkour/motions-low-climb-76,
+    file://${oc.env:HOME}/.cache/php-parkour/motions-high-climb-76
+  num_envs: 4096
+  num_variants: 10
+  headless: true
+
+model:
+  actor:
+    _target_:
+      supermimic.model.Actor
+  critic:
+    _target_:
+      supermimic.model.Critic
+  world_model:
+    _target_:
+      supermimic.model.WorldModel
+  bf16: true
+
+train:
+  seed: 42
+  iterations: 32000
+  replay_capacity: 1000
+  prefill_steps: 64
+  wm_only_iterations: 500
+  world_updates_per_iteration: 10
+  utd: 0.4
+  collection_action_std: 0.1
+  lr: 0.0002
+  compile: true
+  cuda_graph: false
+  world_model:
+    batch_size: 2048
+    horizon: 8
+  policy:
+    batch_size: 4096
+    horizon: 32
+    gamma: 0.99
+    lam: 0.95
+    critic_epochs: 5
+    critic_mini_batches: 4
+  reset_sampling:
+    horizon: 20
+    memory: 256
+    steepness: 25.0
+    explore: 0.5
+    keep: 0.1
+  save_every: 1000
+  resume: null
+  init_from: null
+
+wm_loss:
+  _target_:
+    supermimic.g1.loss.world_model_loss
+  _partial_: true
+  root_position_scale: 0.01
+  root_orientation_scale: 0.02
+  joint_position_scale: 0.1
+  joint_velocity_scale: 3.14
+
+log:
+  every: 1
+  online: true
+  project: php-supermimic
+
+hydra:
+  run:
+    dir: ${output}/hydra
+  job:
+    chdir: false
