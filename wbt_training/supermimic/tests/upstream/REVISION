@@ -1,5 +1,0 @@
-Repository: https://github.com/yhx1203/supermimic_parkour
-Commit: f398519453a25b3f10722626b7356266d8b7f875
-networks.py, mdp.py, rotations.py and core/{state_spec,dynamics,rotations}.py are retained verbatim for independent complete WorldModel numerical tests.
-Production imports no code from this directory.
-The production adapter preserves complete dynamics + termination head and state/BCE objective; only PHP state/control/geometry/task boundary conventions are adapted.
