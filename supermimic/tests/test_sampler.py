@@ -1,6 +1,7 @@
 """G1 sampling contracts with the LoNG replay and a synthetic motion loader."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -9,15 +10,15 @@ from tensordict import TensorDict
 from supermimic.g1.sampler import (
     FEATURES, SamplingData, insert_transition, policy_batch, sample_starts, sample_windows, world_model_batch,
 )
-from thirdparty.supermimic import PolicyBatch, WorldModelBatch
+from thirdparty.supermimic import CapturedUpdate, PolicyBatch, WorldModelBatch
 from thirdparty.supermimic.replay_buffer import ReplayBuffer
 
 
-def _replay(n=1, capacity=5, window=3, horizon=2, batch=32):
+def _replay(n=1, capacity=5, window=3, horizon=2, batch=32, max_episode_length=20, iterations=2):
     cfg = SimpleNamespace(
-        replay_capacity=capacity,
+        replay_capacity=capacity, iterations=iterations, wm_only_iterations=1,
         world_model=SimpleNamespace(batch_size=batch, horizon=window),
-        policy=SimpleNamespace(batch_size=batch, horizon=horizon),
+        policy=SimpleNamespace(batch_size=batch, horizon=horizon, action_delay_prob=.5),
     )
     # Two source clips in the same terrain, then a scene change at frame 15.
     ends = torch.zeros(24, dtype=torch.bool)
@@ -34,11 +35,14 @@ def _replay(n=1, capacity=5, window=3, horizon=2, batch=32):
     command = SimpleNamespace(motion=motion, tracked_body_indexes=torch.arange(13, -1, -1))
     origins = torch.arange(n).float()[:, None].expand(-1, 3)
     env = SimpleNamespace(
-        device="cpu", num_envs=n, max_episode_length=20, default_dof_pos=origins[:, :1].expand(-1, 29),
+        device=origins.device, num_envs=n, max_episode_length=max_episode_length,
+        default_dof_pos=origins[:, :1].expand(-1, 29),
         command_manager=SimpleNamespace(get_state=lambda name: command),
         simulator=SimpleNamespace(scene=SimpleNamespace(env_origins=origins)),
     )
-    data = SamplingData(cfg, env, scenes, physics_norm=origins[:, :1].expand(-1, 33), com_b=torch.zeros(30, 3))
+    physics = origins[:, :1].expand(-1, 33), torch.zeros(n, 30, 3)
+    with patch("supermimic.g1.sampler.physical_parameters", return_value=physics):
+        data = SamplingData(cfg, env, scenes, tree=None)
     return ReplayBuffer(capacity, n, FEATURES), data
 
 
@@ -52,7 +56,7 @@ def _step(t, n=1, **overrides):
         "reference_frame": frame, "previous_action": action + 20,
         "aligned_pos_w": state[:, None, :3].expand(-1, 14, 3),
         "aligned_quat_w": state[:, None, :4].expand(-1, 14, 4),
-        "episode_step": frame, "observation_valid": frame >= 0,
+        "episode_step": frame,
         **overrides,
     }, batch_size=[n])
 
@@ -61,10 +65,7 @@ def test_wrap_samples_uniform_windows_and_independent_valid_policy_starts():
     replay, data = _replay(n=4, batch=128)
     assert sample_windows(replay, data, 1) is None and sample_starts(replay, data) is None
     for t in range(7):
-        insert_transition(replay, data, _step(
-            t, 4, terminated=torch.tensor([True, False, t == 3, t == 4]),
-            observation_valid=torch.tensor([t in (1, 3, 6), t == 5, False, t == 6]),
-        ))
+        insert_transition(replay, data, _step(t, 4, terminated=torch.tensor([True, False, t == 3, t == 4])))
 
     # Retained frames 2..6 give five equally likely (time, env) pairs.
     candidates = torch.tensor([[2, 1], [2, 3], [3, 1], [4, 1], [4, 2]])
@@ -80,35 +81,61 @@ def test_wrap_samples_uniform_windows_and_independent_valid_policy_starts():
         torch.testing.assert_close(window.controls[..., 0], time + 10)
         torch.testing.assert_close(window.targets[..., 0], time + 100)
         assert window.context[-1] is window.context[0] and window.context[0].reference is None
+        assert window.context[0].delay_action is None
 
     # Policy draws weight each valid pair equally, independent of the physics window counts.
     with torch.random.fork_rng(devices=[]):
-        pairs = torch.tensor([[3, 0], [5, 1], [6, 0], [6, 3]])[torch.randint(4, (128,))]
+        candidates = torch.cartesian_prod(torch.arange(2, 7), torch.arange(4))
+        pairs = candidates[torch.randint(len(candidates), (128,))]
+        delay = torch.rand(128, 1) < .5
         rng = torch.get_rng_state()
     starts = policy_batch(sample_starts(replay, data), data)
     torch.testing.assert_close(starts.initial_state[:, 0], pairs[:, 0].float())
     torch.testing.assert_close(starts.context[0].physics_norm[:, 0], pairs[:, 1].float())
+    torch.testing.assert_close(starts.context[0].delay_action, delay)
+    assert all(ctx.delay_action is starts.context[0].delay_action for ctx in starts.context)
     assert torch.equal(torch.get_rng_state(), rng)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA graph replay")
+def test_cuda_graph_resamples_delays_for_each_policy_update():
+    with torch.device("cuda"):
+        _, data = _replay(batch=256)
+        starts = _step(1, 256, env_id=torch.zeros(256, dtype=torch.long))
+
+    def draw(batch):
+        return {"delay": policy_batch(batch, data).context[0].delay_action}
+
+    captured = CapturedUpdate(draw)
+    for _ in range(4):
+        captured(starts)
+    first = captured(starts)["delay"].clone()
+    second = captured(starts)["delay"]
+    assert not torch.equal(first, second)
 
 
 def test_push_breaks_physics_but_the_newest_state_is_a_policy_start():
     replay, data = _replay(n=2, capacity=2, window=2)
-    insert_transition(replay, data, _step(1, 2, truncated=torch.ones(2, dtype=torch.bool),
-                                          observation_valid=torch.zeros(2, dtype=torch.bool)))
-    assert sample_starts(replay, data) is None
-    insert_transition(replay, data, _step(2, 2, observation_valid=torch.tensor([False, True])))
+    insert_transition(replay, data, _step(1, 2, truncated=torch.ones(2, dtype=torch.bool)))
+    insert_transition(replay, data, _step(2, 2))
     assert sample_windows(replay, data, 1) is None
-    starts = policy_batch(sample_starts(replay, data), data)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        sampled = sample_starts(replay, data)
+    frames, envs = sampled["reference_frame"], sampled["env_id"]
+    assert frames.unique().tolist() == [1, 2]
+    starts = policy_batch(sampled, data)
     assert isinstance(starts, PolicyBatch) and len(starts.context) == 3
-    assert (starts.initial_state == 2).all() and (starts.initial_memory == 22).all()
+    assert (starts.initial_state == frames[:, None]).all()
+    assert (starts.initial_memory == frames[:, None] + 20).all()
     for t, context in enumerate(starts.context):
         ref = context.reference
-        assert (context.default_joint_pos == 1).all() and context.com_b.shape == (32, 30, 3)
-        assert (ref.joint_pos == 2 + t).all()
-        assert (ref.body_pos_w[:, 0] == 1300 + 2 + t + 1).all()
-        assert (ref.body_lin_vel_w[:, 0] == 1300 + 2 + t).all()
+        assert (context.default_joint_pos == envs[:, None]).all()
+        assert (ref.joint_pos == frames[:, None] + t).all()
+        assert (ref.body_pos_w[:, 0] == (1300 + frames + t + envs)[:, None]).all()
+        assert (ref.body_lin_vel_w[:, 0] == (1300 + frames + t)[:, None]).all()
         if t == 0:
-            assert (context.aligned_reference[0] == 2).all()
+            assert (context.aligned_reference[0] == frames[:, None, None]).all()
         else:
             assert context.aligned_reference is None
 
@@ -124,23 +151,56 @@ def test_bootstrap_cannot_reach_clip_end_new_scene_or_timeout(frame, episode_ste
     assert (world_model_batch(sample_windows(replay, data, 1)[0], data).targets == frame + 100).all()
 
 
-@pytest.mark.parametrize("frame, episode_step", [(10, 2), (15, 2), (4, 0), (4, 3)])
-def test_adjacent_frames_cannot_bridge_clips_scenes_resets_or_skipped_steps(frame, episode_step):
+@pytest.mark.parametrize("horizon, max_episode_length, reason", [(8, 8, "timeout"), (9, 20, "reference clip")])
+def test_impossible_starts_only_block_policy_training(horizon, max_episode_length, reason):
+    # Frames 0..8 are the longest uninterrupted span, including the bootstrap.
+    with pytest.raises(ValueError, match=reason):
+        _replay(horizon=horizon, max_episode_length=max_episode_length)
+
+    replay, data = _replay(horizon=horizon, max_episode_length=max_episode_length, iterations=1)
+    for t in range(data.window):
+        insert_transition(replay, data, _step(t))
+    assert sample_windows(replay, data, 1) is not None
+    assert sample_starts(replay, data) is None
+
+
+def test_last_nonterminal_frame_can_bootstrap_just_before_timeout():
+    replay, data = _replay(horizon=8, max_episode_length=9)
+    insert_transition(replay, data, _step(0))
+    assert (sample_starts(replay, data)["reference_frame"] == 0).all()
+
+
+@pytest.mark.parametrize("boundary", ["terminated", "truncated"])
+def test_real_boundaries_cut_windows_and_allow_new_policy_starts(boundary):
     replay, data = _replay(capacity=2, window=2)
-    insert_transition(replay, data, _step(frame - 1, episode_step=torch.tensor([1])))
-    insert_transition(replay, data, _step(frame, episode_step=torch.tensor([episode_step])))
+    insert_transition(replay, data, _step(8, **{boundary: torch.tensor([True])}))
+    assert sample_starts(replay, data) is None
+    episode_step = 0 if boundary == "terminated" else 9
+    insert_transition(replay, data, _step(10, episode_step=torch.tensor([episode_step])))
+    assert sample_windows(replay, data, 1) is None
+    assert (sample_starts(replay, data)["reference_frame"] == 10).all()
+
+
+def test_external_reset_and_collection_gap_cut_open_windows_explicitly():
+    replay, data = _replay(n=2, capacity=2, window=2)
+    insert_transition(replay, data, _step(1, 2))
+    replay.truncate(torch.tensor([True, False]))
+    insert_transition(replay, data, _step(2, 2, episode_step=torch.tensor([0, 2])))
+    assert (sample_windows(replay, data, 1)["env_id"] == 1).all()
+    replay.truncate()
+    insert_transition(replay, data, _step(4, 2))
     assert sample_windows(replay, data, 1) is None
 
 
-def test_rejected_broadcast_does_not_overwrite_and_skipped_frame_truncates_window():
-    replay, data = _replay(capacity=2, window=2)
-    insert_transition(replay, data, _step(1))
-    insert_transition(replay, data, _step(2))
-    with pytest.raises(ValueError, match="control"):
-        insert_transition(replay, data, _step(3, control=torch.zeros(1, 1)))
-    assert (world_model_batch(sample_windows(replay, data, 1)[0], data).initial_state == 1).all()
-    insert_transition(replay, data, _step(4, episode_step=torch.tensor([3])))
-    assert sample_windows(replay, data, 1) is None
+@pytest.mark.parametrize("key, value", [
+    ("control", torch.zeros(1, 1)),
+    ("reference_frame", torch.tensor([1], dtype=torch.int32)),
+])
+def test_first_insert_rejects_broadcast_or_implicit_cast(key, value):
+    replay, data = _replay()
+    with pytest.raises(ValueError, match=key):
+        insert_transition(replay, data, _step(1, **{key: value}))
+    assert replay.step == 0
 
 
 def test_one_draw_preserves_update_time_and_batch_order():

@@ -35,6 +35,38 @@ def test_local_scans_preserve_origin_yaw_invalid_cells_and_gradients(device):
     torch.testing.assert_close(grid_grad, grid.new_tensor([[[2., -1.], [2., -1.], [0., 0.]]]))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Warp scans run on CUDA")
+def test_warp_allocates_slopes_only_for_differentiable_queries(monkeypatch):
+    mesh = _mesh([[-2, -2, -6], [2, -2, -2], [2, 2, 6], [-2, 2, 2]], device="cuda")
+    terrain = HeightMap(mesh, torch.tensor([[[-1., -1.], [1., 1.]]]), resolution=.5)
+    scene = torch.tensor([0], device="cuda")
+    pose = torch.tensor([[0., 0., 0., 0., 0., 0., 1.]], device="cuda", requires_grad=True)
+    points = torch.tensor([[[.25, .25], [2., 0.]]], device="cuda", requires_grad=True)
+
+    launch = wp.launch
+    slopes = []
+
+    def record_launch(*args, **kwargs):
+        slopes.append(kwargs["outputs"][-1] is not None)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(wp, "launch", record_launch)
+    expected = terrain.query(points, scene)
+    grad, = torch.autograd.grad(expected[0].sum(), points)
+    torch.testing.assert_close(grad, points.new_tensor([[[1., 2.], [0., 0.]]]))
+    torch.testing.assert_close(terrain.scan(pose, scene, points.detach()[0]), expected)
+    torch.testing.assert_close(terrain.scan(pose.detach(), scene, points[0]), expected)
+    assert slopes == [True, True, True]
+
+    slopes.clear()
+    torch.testing.assert_close(terrain.query(points.detach(), scene), expected)
+    torch.testing.assert_close(terrain.scan(pose.detach(), scene, points.detach()[0]), expected)
+    with torch.no_grad():
+        torch.testing.assert_close(terrain.query(points, scene), expected)
+        torch.testing.assert_close(terrain.scan(pose, scene, points[0]), expected)
+    assert slopes == [False, False, False, False]
+
+
 def test_height_map_interpolates_at_scene_coordinates_with_analytic_gradient():
     # The second surface is z = 4 + 2(x-3) - 3(y-5).
     mesh = _mesh([[-3, 0, 1], [-1, 0, 1], [-1, 2, 1], [-3, 2, 1]],

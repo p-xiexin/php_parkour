@@ -22,13 +22,13 @@ def _rasterize(mesh: wp.uint64, origins: wp.array(dtype=wp.vec2), layout: wp.arr
 
 
 @wp.kernel(enable_backward=False)
-def _scan_kernel(points: wp.array2d(dtype=wp.vec2), pose: wp.array2d(dtype=float), local: int,
+def _scan_kernel(points: wp.array2d(dtype=wp.vec2), pose: wp.array2d(dtype=float),
                  origins: wp.array(dtype=wp.vec2), layout: wp.array(dtype=wp.vec3i),
                  heights: wp.array(dtype=float), inv_res: float, out: wp.array2d(dtype=float),
                  valid: wp.array2d(dtype=wp.bool), slope: wp.array2d(dtype=wp.vec2)):
     b, i = wp.tid()
     # Local grids share offsets. World queries provide independent points per batch row.
-    if local == 1:
+    if pose:
         d = points[0, i]
         c = pose[b, 3]
         s = pose[b, 4]
@@ -65,35 +65,40 @@ def _scan_kernel(points: wp.array2d(dtype=wp.vec2), pose: wp.array2d(dtype=float
         coverage = wp.dot(w, mask)
         if coverage >= 0.999999:
             height = wp.dot(w, h) / coverage
-            # Differentiate both numerator and coverage at partially observed grid edges.
-            dh = (h - mask * height) * (inv_res / coverage)
-            dx = (dh[1] - dh[0]) * (1.0 - fy) + (dh[3] - dh[2]) * fy
-            dy = (dh[2] - dh[0]) * (1.0 - fx) + (dh[3] - dh[1]) * fx
-            slope[b, i] = wp.vec2(dx, dy)
+            if slope:
+                # Differentiate both numerator and coverage at partially observed grid edges.
+                dh = (h - mask * height) * (inv_res / coverage)
+                dx = (dh[1] - dh[0]) * (1.0 - fy) + (dh[3] - dh[2]) * fy
+                dy = (dh[2] - dh[0]) * (1.0 - fx) + (dh[3] - dh[1]) * fx
+                slope[b, i] = wp.vec2(dx, dy)
             out[b, i] = height - z
             valid[b, i] = True
             return
 
-    slope[b, i] = wp.vec2(0.0)
+    if slope:
+        slope[b, i] = wp.vec2(0.0)
     out[b, i] = 0.0
     valid[b, i] = False
 
 
-def _scan_outputs(points, pose, origins, layout, heights, inv_res):
+def _scan_outputs(points, pose, origins, layout, heights, inv_res, need_slope):
     shape = (origins.shape[0], points.shape[1])
-    return points.new_empty(shape), points.new_empty(shape, dtype=torch.bool), points.new_empty((*shape, 2))
+    # Preserve the custom op's output schema without allocating slope storage for sensor reads.
+    slope = points.new_empty((*shape, 2) if need_slope else (0,))
+    return points.new_empty(shape), points.new_empty(shape, dtype=torch.bool), slope
 
 
 @torch.library.custom_op("supermimic::terrain_scan", mutates_args=())
 def _scan(points: Tensor, pose: Tensor | None, origins: Tensor, layout: Tensor,
-          heights: Tensor, inv_res: float) -> tuple[Tensor, Tensor, Tensor]:
-    out, valid, slope = _scan_outputs(points, pose, origins, layout, heights, inv_res)
+          heights: Tensor, inv_res: float, need_slope: bool) -> tuple[Tensor, Tensor, Tensor]:
+    out, valid, slope = _scan_outputs(points, pose, origins, layout, heights, inv_res, need_slope)
     wp.launch(_scan_kernel, dim=tuple(out.shape), stream=wp.stream_from_torch(points.device),
               inputs=[wp.from_torch(points.detach().contiguous(), dtype=wp.vec2),
-                      wp.from_torch(pose.detach()) if pose is not None else None, int(pose is not None),
+                      wp.from_torch(pose.detach()) if pose is not None else None,
                       wp.from_torch(origins, dtype=wp.vec2), wp.from_torch(layout, dtype=wp.vec3i),
                       wp.from_torch(heights), inv_res],
-              outputs=[wp.from_torch(out), wp.from_torch(valid), wp.from_torch(slope, dtype=wp.vec2)])
+              outputs=[wp.from_torch(out), wp.from_torch(valid),
+                       wp.from_torch(slope, dtype=wp.vec2) if need_slope else None])
     return out, valid, slope
 
 
@@ -107,7 +112,7 @@ def _scan_backward(ctx, grad_h, _valid, _slope):
     points, pose, valid, slope = ctx.saved_tensors
     grad_xy = grad_h.unsqueeze(-1) * slope
     if pose is None:
-        return grad_xy, None, None, None, None, None
+        return grad_xy, None, None, None, None, None, None
 
     # Accumulate derivatives for translation and (cos yaw, sin yaw) across the grid.
     gx, gy = grad_xy.unbind(-1)
@@ -119,7 +124,7 @@ def _scan_backward(ctx, grad_h, _valid, _slope):
     if ctx.needs_input_grad[0]:
         c, s = pose[:, 3:4], pose[:, 4:5]
         grad_points = torch.stack((c * gx + s * gy, c * gy - s * gx), -1).sum(0, keepdim=True)
-    return grad_points, grad_pose, None, None, None, None
+    return grad_points, grad_pose, None, None, None, None, None
 
 
 _scan.register_fake(_scan_outputs)
@@ -164,7 +169,9 @@ class HeightMap:
         ids = scene_id.reshape(-1)
         origins = self.origins.index_select(0, ids)
         layout = self.layout.index_select(0, ids)
-        height, valid, _ = _scan(points, pose, origins, layout, self.heights, 1. / self.resolution)
+        # Read grad mode before custom-op dispatch, which runs the kernel without autograd.
+        need_slope = torch.is_grad_enabled() and (points.requires_grad or (pose is not None and pose.requires_grad))
+        height, valid, _ = _scan(points, pose, origins, layout, self.heights, 1. / self.resolution, need_slope)
         return height.reshape(shape), valid.reshape(shape)
 
     def scan(self, root_pose: Tensor, scene_id: Tensor, offsets: Tensor) -> tuple[Tensor, Tensor]:

@@ -24,7 +24,7 @@ def main(cfg: DictConfig):
     try:
         # MotionLoader and the terrain manager read these files once during setup.
         with TemporaryDirectory(prefix="g1-wbt-") as folder:
-            experiment, scene_ids, bounds = build_experiment(cfg, Path(folder))
+            experiment, scene_ids, bounds, task_names = build_experiment(cfg, Path(folder))
             env, _, app = setup_simulation_environment(experiment)
 
         # IsaacSim must load its bundled Warp before the terrain kernels are imported.
@@ -32,7 +32,7 @@ def main(cfg: DictConfig):
 
         torch.set_float32_matmul_precision("high" if cfg.model.bf16 else "highest")
         torch.backends.cudnn.allow_tf32 = cfg.model.bf16
-        trainer = Trainer(cfg, env, scene_ids, bounds)
+        trainer = Trainer(cfg, env, scene_ids, bounds, task_names)
         with metric_writer(cfg) as write:
             trainer.train(write)
     except BaseException:

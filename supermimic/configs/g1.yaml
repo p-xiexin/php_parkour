@@ -10,8 +10,16 @@ holosoma:
     file://${oc.env:HOME}/.cache/php-parkour/motions-low-climb-76,
     file://${oc.env:HOME}/.cache/php-parkour/motions-high-climb-76
   num_envs: 4096
-  num_variants: 10
+  num_variants: 8  # Train on variants 0-7, reserve 8 and 9 for evaluation.
   headless: true
+  push_interval_s: [1.0, 2.0]
+  reward_sigmas:
+    motion_relative_body_position_error_exp: 0.06
+    motion_global_body_lin_vel: 0.5
+  standing:
+    weight: -1.0
+    linear_speed: 0.01  # m/s
+    angular_speed: 0.05  # rad/s
 
 model:
   actor:
@@ -33,26 +41,30 @@ train:
   wm_only_iterations: 500
   world_updates_per_iteration: 10
   utd: 0.4
-  collection_action_std: 0.1
   lr: 0.0002
   compile: true
   cuda_graph: false
+  reset_sampling:
+    bin_seconds: 0.2
+    horizon: 20
+    memory: 256
+    steepness: 25.0
+    explore: 0.5
+    keep: 0.1
   world_model:
     batch_size: 2048
     horizon: 8
   policy:
     batch_size: 4096
     horizon: 32
+    action_delay_prob: 0.5
+    lr_min: 0.00005
+    lr_decay_steps: 25000
+    ema_decay: 0.995
     gamma: 0.99
     lam: 0.95
     critic_epochs: 5
     critic_mini_batches: 4
-  reset_sampling:
-    horizon: 20
-    memory: 256
-    steepness: 25.0
-    explore: 0.5
-    keep: 0.1
   save_every: 1000
   resume: null
   init_from: null
@@ -67,7 +79,7 @@ wm_loss:
   joint_velocity_scale: 3.14
 
 log:
-  every: 1
+  every: 50
   online: true
   project: php-supermimic
 

@@ -14,8 +14,8 @@ _METADATA = ("fps", "joint_names", "body_names")
 _FIELDS = ("joint_pos", "joint_vel", "body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w")
 
 
-def _clips(host):
-    for family, source in enumerate(RegistryResolver().resolve(host.registry)):
+def _clips(sources, num_variants):
+    for family, source in enumerate(sources):
         for path, terrain, obj in bundle_pairs(source.directory):
             with np.load(path, allow_pickle=False) as archive:
                 motion = {key: archive[key] for key in (*_METADATA, *_FIELDS)}
@@ -24,19 +24,23 @@ def _clips(host):
             if terrain is None:
                 if obj is not None:
                     raise ValueError(f"Expected PHP box variants for {path}, found only {obj}")
-                boxes = np.empty((0, host.num_variants, 10))
+                boxes = np.empty((0, num_variants, 10))
             else:
-                boxes = np.load(terrain, allow_pickle=False)[:, :host.num_variants].astype(np.float64)
-                if boxes.shape[1:] != (host.num_variants, 10) or (boxes[..., 7:] <= 0).any():
+                boxes = np.load(terrain, allow_pickle=False)[:, :num_variants].astype(np.float64)
+                if boxes.shape[1:] != (num_variants, 10) or (boxes[..., 7:] <= 0).any():
                     raise ValueError(f"Expected [obstacle, variant, xyz + wxyz + size] in {terrain}")
             yield family, motion, boxes
 
 
-def prepare_scene(host, folder: Path) -> tuple[torch.Tensor, torch.Tensor]:
-    """Write WBT's NPZ and OBJ. Return frame-to-scene indices and per-scene bounds in mesh XY."""
+def prepare_scene(host, folder: Path) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
+    """Write WBT's NPZ and OBJ. Task names follow the same source order as motion_idxs."""
+    sources = RegistryResolver().resolve(host.registry)
+    names = [Path(s.reference).name.partition(":")[0].removeprefix("motions-").replace("-", "_") for s in sources]
+    if len(set(names)) != len(names):
+        raise ValueError("Motion sources must have distinct names for per-task metrics")
     cube = trimesh.creation.box()
     clips, bounds = [], []
-    for family, motion, boxes in _clips(host):
+    for family, motion, boxes in _clips(sources, host.num_variants):
         if clips and any(not np.array_equal(motion[k], clips[0][1][k]) for k in _METADATA):
             raise ValueError("Motion FPS, body and joint order must agree across clips")
         # Transform the actual vertices once. All variants of a clip use the same footprint.
@@ -55,6 +59,7 @@ def prepare_scene(host, folder: Path) -> tuple[torch.Tensor, torch.Tensor]:
     stride = (bounds[:, 1] - bounds[:, 0]).max(0) + 4.
     count = len(clips) * host.num_variants
     cols = math.ceil(math.sqrt(count))
+    # ReturnSampler folds these identical, variant-major timelines onto one motion axis.
     lengths = np.tile([len(m["joint_pos"]) for _, m, _ in clips], host.num_variants)
     ends = lengths.cumsum() - 1
     frames = int(lengths.sum())
@@ -91,4 +96,4 @@ def prepare_scene(host, folder: Path) -> tuple[torch.Tensor, torch.Tensor]:
     faces = cube.faces + 8 * np.arange(len(boxes))[:, None, None]
     mesh = trimesh.Trimesh(boxes.reshape(-1, 3), faces.reshape(-1, 3), process=False)
     mesh.export(folder / "terrain.obj")
-    return torch.from_numpy(np.repeat(np.arange(count), lengths)), torch.from_numpy(regions)
+    return torch.from_numpy(np.repeat(np.arange(count), lengths)), torch.from_numpy(regions), names

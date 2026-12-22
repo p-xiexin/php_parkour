@@ -6,9 +6,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
+from holosoma.config_types.command import CommandTermCfg
+from holosoma.config_types.reward import RewardTermCfg
 from holosoma.config_types.terrain import MeshType
 from holosoma.config_values.logger import disabled
 from holosoma.simulator.base_simulator.hooks import Phase
+from holosoma.utils.average_meters import TensorAverageMeterDict
 from tensordict import TensorDict
 from torch import Tensor
 from wbt_training.config_values import experiment as presets
@@ -20,13 +23,32 @@ if TYPE_CHECKING:
     from ..geom import KinematicTree
 
 
+def prioritize_failure(env, env_ids):
+    """Keep simultaneous tracking failures terminal before WBT clears its termination flags."""
+    env.time_out_buf[env_ids] &= ~env.termination_manager.terminated[env_ids]
+
+
+def refresh_after_motion_step(env):
+    """Refresh only teleported poses before WBT reads the next Actor observation."""
+    command = env.command_manager.get_state("motion_command")
+    ids = (command.motion_end_reset | (env.episode_length_buf == 0)).nonzero().flatten()
+    if ids.numel():
+        # Clip changes follow WBT's root cache update. Final observations can also cache the old scan.
+        env.base_quat[ids] = env.simulator.base_quat[ids]
+        env.simulator.scene.sensors["height_scanner"].reset(ids)
+
+
 def build_experiment(cfg, folder: Path):
-    """Keep PHP's native actions, actor observations, rewards, termination and randomization."""
+    """Apply G1 scene and tracking settings to a copy of the PHP teacher preset."""
     host = cfg.holosoma
     preset = getattr(presets, host.preset)
     if preset.robot.control.control_mode != "implicit_position_target":
         raise ValueError("G1 replay expects processed actions to be PD position targets")
-    frame_scene_ids, bounds = prepare_scene(host, folder)
+    # Holosoma rounds the interval bounds down to whole seconds before drawing.
+    low, high = host.push_interval_s
+    if not (1 <= low < high and low == int(low) and high == int(high)):
+        raise ValueError("Holosoma push_interval_s requires integer bounds with 1 <= low < high")
+    frame_scene_ids, bounds, task_names = prepare_scene(host, folder)
 
     # The scene already contains every variant. Disable the preset's second preprocessing pass.
     training = replace(preset.training, name=cfg.run_name, seed=cfg.train.seed, headless=host.headless,
@@ -36,16 +58,41 @@ def build_experiment(cfg, folder: Path):
     motion = replace(term.params["motion_config"], motion_file=str(folder / "motion.npz"),
                      motion_dir="", shard_motions=False)
     command = replace(term, params={**term.params, "motion_config": motion})
+    failure = CommandTermCfg(func="supermimic.g1.env:prioritize_failure")
+    refresh = CommandTermCfg(func="supermimic.g1.env:refresh_after_motion_step")
+    commands = replace(preset.command, setup_terms={**terms, "motion_command": command},
+                       reset_terms={**preset.command.reset_terms, "prioritize_failure": failure},
+                       step_terms={**preset.command.step_terms, "refresh_after_motion_step": refresh})
+
+    setup = preset.randomization.setup_terms
+    push = setup["push_randomizer_state"]
+    push = replace(push, params={**push.params, "push_interval_s": [low, high]})
+    randomization = replace(preset.randomization, setup_terms={**setup, "push_randomizer_state": push})
     terrain = replace(preset.terrain.terrain_term, mesh_type=MeshType.LOAD_OBJ,
                       obj_file_path=str(folder / "terrain.obj"), num_rows=1, num_cols=1)
+    # The real reward manager and imagined reward share these tracking scales.
+    rewards = dict(preset.reward.terms)
+    for name, sigma in host.reward_sigmas.items():
+        term = rewards[name]
+        rewards[name] = replace(term, params={**term.params, "sigma": sigma})
+    legs = preset.robot.lower_dof_names
+    if preset.robot.dof_names[:len(legs)] != legs:
+        raise ValueError("G1 standing reward requires the leg joints first in simulator order")
+    bodies = ("pelvis", "left_ankle_roll_link", "right_ankle_roll_link")
+    rewards["stand_still"] = RewardTermCfg(
+        func="supermimic.g1.reward:stand_still", weight=host.standing.weight,
+        params=dict(leg_count=len(legs), body_ids=tuple(motion.body_names_to_track.index(k) for k in bodies),
+                    linear_speed=host.standing.linear_speed, angular_speed=host.standing.angular_speed),
+    )
     observation = preset.observation
     experiment = replace(
-        preset, training=training, command=replace(preset.command, setup_terms={**terms, "motion_command": command}),
+        preset, training=training, command=commands, randomization=randomization,
         observation=replace(observation, groups={"actor_obs": observation.groups["actor_obs"]}),
+        reward=replace(preset.reward, terms=rewards),
         terrain=replace(preset.terrain, terrain_term=terrain), scene=replace(preset.scene, env_spacing=0.),
         logger=replace(disabled, base_dir=str(Path(cfg.output) / "holosoma")),
     )
-    return use_php_isaacsim(experiment), frame_scene_ids, bounds
+    return use_php_isaacsim(experiment), frame_scene_ids, bounds, task_names
 
 
 @torch.no_grad()
@@ -96,17 +143,6 @@ def physical_state(env) -> Tensor:
     return torch.cat((sim.robot_root_states[:, :], sim.dof_pos, sim.dof_vel), -1)
 
 
-def observation_valid(env, state: Tensor) -> Tensor:
-    """Discard stale policy starts after WBT teleports, while retaining their physics data."""
-    sensor = env.simulator.scene.sensors["height_scanner"].data
-    valid = (sensor.pos_w - state[:, :3]).abs().amax(-1) < 1e-4
-    quat = state[:, 3:7]
-    for cached in (env.base_quat, sensor.quat_w[:, [1, 2, 3, 0]]):
-        # Both signs represent the same orientation.
-        valid &= torch.minimum((cached - quat).abs().amax(-1), (cached + quat).abs().amax(-1)) < 1e-5
-    return valid
-
-
 @contextmanager
 def real_steps(env):
     """Bind one FRAME_END callback for the entire collection lifetime."""
@@ -122,13 +158,11 @@ def real_steps(env):
     @torch.no_grad()
     def step(action: Tensor):
         nonlocal frame_end
-        state = physical_state(env)
         transition = TensorDict({
-            "state": state, "reference_frame": command.time_steps.clone(),
+            "state": physical_state(env), "reference_frame": command.time_steps.clone(),
             "episode_step": env.episode_length_buf.clone(), "previous_action": env.action_manager.action.clone(),
             "aligned_pos_w": command.body_pos_relative_w.clone(),
             "aligned_quat_w": command.body_quat_relative_w.clone(),
-            "observation_valid": observation_valid(env, state),
         }, batch_size=[env.num_envs])
         obs, reward, done, extras = env.step({"actions": action})
         transition["next_state"], transition["control"] = frame_end
@@ -138,9 +172,13 @@ def real_steps(env):
         done = done.bool()
         timeout = env.time_out_buf
         transition["terminated"] = done & ~timeout
+        # A wrap after an episode reset belongs to the new clip, not the outgoing episode.
+        command.adaptive_timesteps_sampler.record(
+            transition["reference_frame"], reward, transition["terminated"], command.motion_end_reset & ~done, timeout,
+        )
         interrupted = timeout | command.motion_end_reset | env.need_to_refresh_envs
         transition["truncated"] = interrupted & ~transition["terminated"]
-        return obs["actor_obs"], transition, reward, done, extras
+        return obs["actor_obs"], transition, done, extras
 
     hook = env.simulator.hooks.add(Phase.FRAME_END, capture)
     try:
@@ -149,18 +187,57 @@ def real_steps(env):
         hook.remove()
 
 
-def episode_metrics(env, step, done, extras):
-    """Use WBT's real tracking errors and completed episodes, including rewards before replay prefill."""
-    metrics = {f"Env/{key.removeprefix('motion/')}": value.mean() for key, value in extras["to_log"].items()
-               if key.startswith("motion/")}
-    episode = extras["episode"]
-    completed = len(next(iter(episode.values())))
-    if completed:
-        # PHP reports each weighted episode sum divided by the configured duration in seconds.
-        metrics.update({f"Env/{key}": value for key, value in episode.items()})
-        metrics["Train/mean_reward"] = sum(episode.values()) * env.max_episode_length_s
-        ids = done.nonzero().flatten()
-        metrics["Train/mean_episode_length"] = step["episode_step"][ids].float() + 1
-        metrics["Episode/termination_rate"] = step["terminated"][ids].float()
-        metrics["Episode/timeout_rate"] = env.time_out_buf[ids].float()
-    return metrics, completed
+class TaskStats:
+    """Aggregate WBT episodes and per-source sampling counts between log writes."""
+
+    def __init__(self, names: list[str], motion_idxs: Tensor, max_episode_length_s: float):
+        self.names = names
+        self.task = motion_idxs
+        self.counts = motion_idxs.new_zeros((len(names), 3))
+        self.max_episode_length_s = max_episode_length_s
+        self.metrics = TensorAverageMeterDict()
+        self.completed = 0
+        self.recent_episodes = torch.empty((0, 2), device=motion_idxs.device)
+
+    def collect(self, step, done, extras, *, prefill=False):
+        ids = self.task[step["reference_frame"]]
+        self.counts[:, 0].scatter_add_(0, ids, torch.ones_like(ids))
+        self.counts[:, 1].scatter_add_(0, ids, step["terminated"].long())
+        if prefill:
+            return
+
+        self.metrics.add({f"Env/{k.removeprefix('motion/')}": v.mean() for k, v in extras["to_log"].items()
+                          if k.startswith("motion/")})
+        finished = done.nonzero().flatten()
+        if not len(finished):
+            return
+
+        episode = extras["episode"]
+        self.metrics.add({f"Env/{k}": v for k, v in episode.items()})
+        self.metrics.add({
+            "Episode/termination_rate": step["terminated"][finished].float(),
+            "Episode/timeout_rate": step["truncated"][finished].float(),
+        })
+        # PHP divides each weighted episode sum by the configured duration in seconds.
+        returns = sum(episode.values()) * self.max_episode_length_s
+        lengths = step["episode_step"][finished].float() + 1
+        episodes = torch.stack((returns, lengths), dim=1)
+        self.recent_episodes = torch.cat((self.recent_episodes, episodes))[-100:]
+        self.completed += len(finished)
+
+    def imagine(self, starts):
+        ids = self.task[starts["reference_frame"]]
+        self.counts[:, 2].scatter_add_(0, ids, torch.ones_like(ids))
+
+    def flush(self):
+        metrics = self.metrics.mean_and_clear()
+        metrics["Episode/completed"] = self.completed
+        self.completed = 0
+        if len(self.recent_episodes):
+            metrics["Train/mean_reward"], metrics["Train/mean_episode_length"] = self.recent_episodes.mean(0)
+        for name, (samples, failures, starts) in zip(self.names, self.counts.tolist(), strict=True):
+            metrics[f"Env/{name}_samples"] = samples
+            metrics[f"Env/{name}_failures"] = failures
+            metrics[f"Imagine/{name}_starts"] = starts
+        self.counts.zero_()
+        return metrics

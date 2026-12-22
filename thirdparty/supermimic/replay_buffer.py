@@ -11,7 +11,7 @@ import torch
 from tensordict import NestedKey, TensorDict
 
 
-Sampler = Callable[[TensorDict, tuple[torch.Tensor, torch.Tensor], int], torch.Tensor]
+Sampler = Callable[[TensorDict, tuple[torch.Tensor, torch.Tensor], int], torch.Tensor | None]
 
 
 def uniform_sampler(storage: TensorDict, candidates, batch_size: int) -> torch.Tensor:
@@ -30,7 +30,7 @@ class Feature(NamedTuple):
 class ReplayBuffer:
     """Store [time, env] transitions. Only terminated and truncated define boundaries.
 
-    A sampler(storage, candidates, batch_size) returns [B] row indices.
+    A sampler(storage, candidates, batch_size) returns [B] row indices or None if all are filtered out.
     Read candidate values with storage[key][candidates] in time-major order.
     """
 
@@ -76,6 +76,8 @@ class ReplayBuffer:
     def _sample_indices(self, candidates, batch_size, sampler):
         """Map the sampler's row selection to storage coordinates."""
         rows = sampler(self.storage, candidates, batch_size)
+        if rows is None:
+            return None
         if rows.shape != (batch_size,):
             raise ValueError("sampler must return one candidate index per sample")
         slots, envs = candidates
@@ -103,7 +105,10 @@ class ReplayBuffer:
             return None
 
         candidates = (oldest + offset) % self.capacity, envs
-        slot, env = self._sample_indices(candidates, batch_size, sampler)
+        indices = self._sample_indices(candidates, batch_size, sampler)
+        if indices is None:
+            return None
+        slot, env = indices
         steps = slot + torch.arange(horizon, device=self.device)[:, None]
         fields = self.storage if keys is None else self.storage.select(*keys)
         return fields[steps % self.capacity, env]
@@ -116,18 +121,23 @@ class ReplayBuffer:
         keys=None,
         history_keys=None,
         sampler: Sampler = uniform_sampler,
-    ) -> tuple[TensorDict, TensorDict | None, torch.Tensor | None]:
+    ) -> tuple[TensorDict, TensorDict | None, torch.Tensor | None] | None:
         """Return current transitions [B], history [L,B] and a padding mask [L,B].
 
-        Sample after at least one insert. All stored starts are eligible.
+        Return None when the buffer is empty or the sampler finds no eligible starts.
         Positive lengths include the start. Zero returns None for history and mask.
         """
         size = min(self.step, self.capacity)
+        if not size:
+            return None
         oldest = self.step - size
         begin = (oldest % self.capacity) * self.num_envs
         count = size * self.num_envs
         candidates = self._slots[begin : begin + count], self._envs[:count]
-        slot, env = self._sample_indices(candidates, batch_size, sampler)
+        indices = self._sample_indices(candidates, batch_size, sampler)
+        if indices is None:
+            return None
+        slot, env = indices
         fields = self.storage if keys is None else self.storage.select(*keys)
         starts = fields[slot, env]
         if history_length == 0:

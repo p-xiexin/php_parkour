@@ -26,7 +26,7 @@ class Actor(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.network = _mlp(ACTOR_OBS_DIM, NUM_JOINTS)
-        # Start close to the default joint pose before applying exploration noise.
+        # Start close to the default joint pose.
         with torch.no_grad():
             self.network[-1].weight.mul_(.01)
             self.network[-1].bias.zero_()

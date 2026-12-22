@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from omegaconf import OmegaConf
+from wbt_training.utils.registry import entries
 
 
 @dataclass
@@ -47,34 +48,56 @@ def _save(path: Path, payload):
         temp.unlink(missing_ok=True)
 
 
-def save_checkpoint(cfg, algo, sampler, progress: Progress):
+def save_checkpoint(cfg, algo, sampler, progress: Progress, *, actor_ema):
     output = Path(cfg.output)
     config = OmegaConf.to_container(cfg, resolve=True)
+    policy = actor_ema.state_dict()
     _save(output / "last.pt", {
-        "model": algo.model.state_dict(), "progress": asdict(progress), "config": config,
+        "model": algo.model.state_dict(), "actor_ema": policy, "progress": asdict(progress), "config": config,
         "optimizers": {name: [opt.state_dict() for opt in group] for name, group in algo.optimizers.items()},
         "sampler": sampler.state_dict(), "rng": rng_state(),
     })
     _save(output / "teacher.pt", {
-        "policy": algo.model.actor.state_dict(), "iteration": progress.iteration, "config": config,
+        "policy": policy, "iteration": progress.iteration, "config": config,
     })
 
 
-def load_checkpoint(path, algo, sampler, *, init_only=False) -> Progress:
-    """Restore before reset_all. Initialization reuses the actor, dynamics and their normalizers only."""
-    state = torch.load(path, map_location="cpu", weights_only=True)
-    if init_only:
+def load_checkpoint(cfg, algo, sampler, *, actor_ema) -> Progress:
+    """Resume learning, initialize from live weights, or start with the freshly constructed modules."""
+    train = cfg.train
+    if train.resume and train.init_from:
+        raise ValueError("Choose either train.resume or train.init_from")
+    if not (train.resume or train.init_from):
+        return Progress()
+    state = torch.load(train.resume or train.init_from, map_location="cpu", weights_only=True)
+    if train.init_from:
         weights = algo.model.state_dict()
         for key in weights:
             if not key.startswith("critic."):
                 weights[key] = state["model"][key]
         algo.model.load_state_dict(weights)
+        actor_ema.load_state_dict(algo.model.actor.state_dict())
         return Progress()
 
+    # A reordered registry can keep exactly the same number of bins while changing every bin's meaning.
+    saved_cfg = OmegaConf.create(state["config"])
+    if (entries(saved_cfg.holosoma.registry, "registry") != entries(cfg.holosoma.registry, "registry")
+            or saved_cfg.holosoma.num_variants != cfg.holosoma.num_variants
+            or saved_cfg.train.reset_sampling.bin_seconds != train.reset_sampling.bin_seconds):
+        raise ValueError("Resume requires the same registry order, num_variants and bin_seconds. "
+                         "Use train.init_from to start with a different motion timeline.")
+
     algo.model.load_state_dict(state["model"])
+    actor_ema.load_state_dict(state["actor_ema"])
     for name, group in algo.optimizers.items():
         for opt, saved in zip(group, state["optimizers"][name], strict=True):
+            # Keep configured fixed rates and the shared Actor tensor. The next policy step schedules it.
+            groups = opt.param_groups
             opt.load_state_dict(saved)
+            for live, restored in zip(groups, opt.param_groups, strict=True):
+                if torch.is_tensor(live["lr"]):
+                    live["lr"].fill_(restored["lr"])
+                restored["lr"] = live["lr"]
     sampler.load_state_dict(state["sampler"])
     restore_rng(state["rng"])
     return Progress(**state["progress"])

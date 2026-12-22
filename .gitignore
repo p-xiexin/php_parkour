@@ -35,3 +35,4 @@ motions/
 
 # User-specific optional service configuration
 .env.local
+work/

@@ -5,7 +5,6 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from .. import NUM_JOINTS
 from ..geom import HeightMap
 from ..geom.rotations import quat_apply, quat_inverse, quat_mul, quat_to_matrix
 
@@ -31,12 +30,13 @@ class Context(NamedTuple):
     default_joint_pos: Tensor | None = None
     reference: Reference | None = None
     aligned_reference: tuple[Tensor, Tensor] | None = None  # Cached PHP pose at the imagination start.
+    delay_action: Tensor | None = None  # [B, 1] bool, fixed for each imagined trajectory.
 
 
 class Frame(NamedTuple):
     """Shared observations and physical quantities at a single imagination step."""
 
-    obs_pi: Tensor
+    actor_terms: tuple[Tensor, ...]
     obs_v: Tensor
     state: Tensor
     previous_action: Tensor
@@ -83,9 +83,11 @@ def height_scan(state: Tensor, env_origin: Tensor, scene_id: Tensor, heightmap: 
     return torch.where(valid, -h - .5, -100.).flatten(-2)
 
 
-def policy_observations(state: Tensor, previous_action: Tensor, context: Context, bodies: tuple[Tensor, ...],
-                        h_scan: Tensor, anchor_id: int) -> tuple[Tensor, Tensor]:
-    """Build clean PHP observations. Actor clipping follows noise injection in act()."""
+def policy_observations(
+    state: Tensor, previous_action: Tensor, context: Context, bodies: tuple[Tensor, ...],
+    h_scan: Tensor, anchor_id: int, term_names: tuple[str, ...],
+) -> tuple[tuple[Tensor, ...], Tensor]:
+    """Keep Actor terms separate until act(). The Critic always sees clean observations."""
     ref = context.reference
     p_w, quat_w_b = bodies[:2]
     p_anchor_w = p_w[..., anchor_id, :]
@@ -100,20 +102,18 @@ def policy_observations(state: Tensor, previous_action: Tensor, context: Context
     omega_b = quat_apply(quat_b_w, state[..., 10:13])
     v_b = quat_apply(quat_b_w, state[..., 7:10])
     q, qd = state[..., 13:].chunk(2, -1)
-    obs_pi = torch.cat((previous_action, omega_b, v_b, q - context.default_joint_pos, qd, h_scan,
-                        ref.joint_pos, ref.joint_vel, R_anchor_ref, p_ref_anchor), -1)
+    # Use the active Holosoma group's term names for both layout and noise.
+    terms = {
+        "actions": previous_action, "base_ang_vel": omega_b, "base_lin_vel": v_b,
+        "dof_pos": q - context.default_joint_pos, "dof_vel": qd, "height_scan": h_scan,
+        "motion_command": torch.cat((ref.joint_pos, ref.joint_vel), -1),
+        "motion_ref_ori_b": R_anchor_ref, "motion_ref_pos_b": p_ref_anchor,
+    }
+    actor_terms = tuple(terms[name] for name in term_names)
 
     # Privileged features are all 14 relative rotations followed by all 14 positions.
     quat_anchor_b = quat_mul(quat_anchor_w.unsqueeze(-2), quat_w_b)
     R_anchor_b = quat_to_matrix(quat_anchor_b)[..., :, :2].flatten(-3)
     p_anchor = quat_apply(quat_anchor_w.unsqueeze(-2), p_w - p_anchor_w.unsqueeze(-2))
-    obs_v = torch.cat((obs_pi, R_anchor_b, p_anchor.flatten(-2)), -1)
-    return obs_pi, obs_v.clamp(-100., 100.)
-
-
-def add_actor_noise(obs_pi: Tensor) -> Tensor:
-    """Draw noise only for the six noisy PHP terms, in observation order."""
-    widths = (NUM_JOINTS, 3, 3, NUM_JOINTS, NUM_JOINTS, 17 * 17 + 2 * NUM_JOINTS, 6, 3)
-    scales = (0., .2, .5, .01, .5, 0., .05, .25)
-    terms = zip(obs_pi.split(widths, -1), scales, strict=True)
-    return torch.cat(tuple(x + (2 * torch.rand_like(x) - 1) * scale if scale else x for x, scale in terms), -1)
+    obs_v = torch.cat((*actor_terms, R_anchor_b, p_anchor.flatten(-2)), -1)
+    return actor_terms, obs_v.clamp(-100., 100.)

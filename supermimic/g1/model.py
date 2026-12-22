@@ -11,9 +11,7 @@ from thirdparty.supermimic import MimicModel
 from .. import NUM_JOINTS
 from ..geom import HeightMap, build_tree, forward_kinematics, integrate_state
 from ..model.world_model import CANONICAL_STATE_DIM
-from .observation import (
-    Context, Frame, add_actor_noise, canonical_state, height_scan, policy_observations, scan_grids, terrain_patch,
-)
+from .observation import Context, Frame, canonical_state, height_scan, policy_observations, scan_grids, terrain_patch
 
 
 class G1Model(MimicModel):
@@ -45,6 +43,11 @@ class G1Model(MimicModel):
         self.register_buffer("wm_grid", wm_grid, persistent=False)
         self.register_buffer("actor_grid", actor_grid, persistent=False)
 
+        # Holosoma concatenates each group in alphabetical term order.
+        actor_obs = env.observation_manager.cfg.groups["actor_obs"]
+        self.term_names = tuple(sorted(actor_obs.terms))
+        self.actor_noise = tuple(actor_obs.terms[k].noise for k in self.term_names) if actor_obs.enable_noise else ()
+
         control = env.robot_config.control
         self.dt = float(env.dt)
         self.physics_substeps = env.simulator.simulator_config.sim.control_decimation_steps
@@ -55,8 +58,6 @@ class G1Model(MimicModel):
     @torch.no_grad()
     def update_stats(self, state: Tensor, applied_targets: Tensor) -> None:
         """Update statistics once per newly collected real transition, before sampling."""
-        if applied_targets.shape != (*state.shape[:-1], NUM_JOINTS):
-            raise ValueError("Each real state needs one set of applied PD targets")
         self.state_normalizer.update(canonical_state(state))
         self.target_normalizer.update(applied_targets)
 
@@ -64,21 +65,34 @@ class G1Model(MimicModel):
         """Share one FK result and one policy scan across the actor, critic and reward."""
         root, q, qd = state.split((13, NUM_JOINTS, NUM_JOINTS), -1)
         bodies = forward_kinematics(self.tree, root, q, qd, self.body_ids, context.com_b)
-        h_scan = height_scan(state, context.env_origin, context.scene_id, self.heightmap, self.actor_grid)
-        obs_pi, obs_v = policy_observations(state, memory, context, bodies, h_scan, self.anchor_id)
-        return Frame(obs_pi, obs_v, state, memory, bodies, context)
+        # Refresh the shared Actor/Critic scan without differentiating through the sensor.
+        with torch.no_grad():
+            h_scan = height_scan(state, context.env_origin, context.scene_id, self.heightmap, self.actor_grid)
+        terms, obs_v = policy_observations(state, memory, context, bodies, h_scan, self.anchor_id, self.term_names)
+        return Frame(terms, obs_v, state, memory, bodies, context)
 
     def act(self, frame: Frame) -> tuple[Tensor, Tensor, Tensor]:
-        """Keep the raw action in memory. Only the PD command is clipped and scaled."""
-        obs = add_actor_noise(frame.obs_pi) if self.actor.training else frame.obs_pi
-        action = self.actor(obs.clamp(-100., 100.))
+        """Delay only the PD command. Reward and memory use the current raw action."""
+        # The terminal bootstrap never calls act(), so it consumes no noise draws.
+        terms = frame.actor_terms
+        if self.actor.training and self.actor_noise:
+            terms = tuple(x + (2 * torch.rand_like(x) - 1) * scale if scale > 0 else x
+                          for x, scale in zip(terms, self.actor_noise, strict=True))
+        action = self.actor(torch.cat(terms, -1).clamp(-100., 100.))
         if action.shape != frame.previous_action.shape:
             raise ValueError("The actor must produce one action per joint and environment")
-        targets = frame.context.default_joint_pos + self.action_scale * action.clamp(-self.action_clip, self.action_clip)
+        # Keep the gradient to the previous Actor output on delayed trajectories.
+        applied = action
+        if self.actor.training:
+            applied = torch.where(frame.context.delay_action, frame.previous_action, action)
+        applied = applied.clamp(-self.action_clip, self.action_clip)
+        targets = frame.context.default_joint_pos + self.action_scale * applied
         return action, targets, action
 
     def _state_dot(self, state: Tensor, control: Tensor, context: Context) -> Tensor:
-        terrain = terrain_patch(state, context.env_origin, context.scene_id, self.heightmap, self.wm_grid)
+        # Stop only the geometric query. The terrain CNN and recurrent state stay differentiable.
+        with torch.no_grad():
+            terrain = terrain_patch(state, context.env_origin, context.scene_id, self.heightmap, self.wm_grid)
         state_norm = self.state_normalizer(canonical_state(state))
         targets_norm = self.target_normalizer(control)
         with torch.autocast(state.device.type, dtype=torch.bfloat16, enabled=self.bf16 and state.is_cuda):
@@ -92,7 +106,8 @@ class G1Model(MimicModel):
 
         # Recompute deterministic dynamics during the actor backward pass, never observation noise.
         if control.requires_grad:
-            state_dot = checkpoint(self._state_dot, state, control, context, use_reentrant=False, preserve_rng_state=False)
+            state_dot = checkpoint(self._state_dot, state, control, context,
+                                   use_reentrant=False, preserve_rng_state=False)
         else:
             state_dot = self._state_dot(state, control, context)
 

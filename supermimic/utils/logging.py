@@ -1,52 +1,73 @@
-"""Write the same scalar record to JSONL and SwanLab at each completed iteration."""
+"""Write one scalar record per completed iteration to JSONL and SwanLab."""
 
 import json
 import logging
-import os
+import select
+import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-import torch
-from omegaconf import OmegaConf
 
-from .checkpoint import restore_rng, rng_state
-
-
-def _swanlab_call(call, *args, **kwargs):
-    # Backend initialization, upload and shutdown must not advance training RNGs.
-    state = rng_state()
-    try:
-        return call(*args, **kwargs)
-    except Exception:
-        logging.exception("SwanLab operation failed, continuing with local JSONL")
-    finally:
-        restore_rng(state)
-
-
-def _start_run(cfg):
+def _log_to_swanlab(output: Path, offset: int):
+    # The SDK runs outside IsaacSim so its dependencies and RNGs never enter training.
     import swanlab
+    import yaml
 
-    # Never block a training job on an interactive login prompt.
-    online = cfg.log.online
-    if online and not (os.getenv("SWANLAB_API_KEY") or swanlab.package.has_api_key()):
-        logging.warning("SwanLab is not logged in. Recording locally only.")
-        online = False
-    return swanlab.init(
-        project=cfg.log.project, experiment_name=cfg.run_name, logdir=str(Path(cfg.output) / "swanlog"),
-        mode="cloud" if online else "local",
-        config=OmegaConf.to_container(cfg, resolve=True),
-        settings=swanlab.Settings(metadata_collect=False, requirements_collect=False,
-                                  hardware_monitor=False, log_proxy_type="none"),
+    cfg = yaml.safe_load((output / "config.yaml").read_text())
+    settings = swanlab.Settings(
+        interactive=False, terminal=swanlab.Settings.Terminal(proxy_type="none"),
+        probe=swanlab.Settings.Probe(hardware=False, runtime=False, requirements=False, conda=False,
+                                     git=False, swanlab=False, monitor=False),
     )
+    run = swanlab.init(
+        project=cfg["log"]["project"], name=cfg["run_name"], log_dir=str(output / "swanlog"),
+        mode="online" if cfg["log"]["online"] else "local", config=cfg, settings=settings,
+    )
+    try:
+        # The parent only closes stdin. Drain complete JSONL rows once more after EOF.
+        with (output / "metrics.jsonl").open("rb") as stream:
+            stream.seek(offset)
+            stopping = False
+            while True:
+                line = stream.readline()
+                if not line.endswith(b"\n"):
+                    if stopping:
+                        break
+                    stream.seek(-len(line), 1)
+                    stopping = bool(select.select([sys.stdin], [], [], 1.)[0])
+                    continue
+                row = json.loads(line)
+                try:
+                    run.log(row, step=row["iteration"])
+                except OSError:
+                    logging.exception("SwanLab upload failed at iteration %d", row["iteration"])
+    finally:
+        run.finish()
 
 
 @contextmanager
 def metric_writer(cfg):
-    """Keep upload optional and isolate I/O failures from the checkpoint schedule."""
-    path = Path(cfg.output) / "metrics.jsonl"
-    run = _swanlab_call(_start_run, cfg)
+    """Append metrics locally. The SDK reads the file independently of the training loop."""
+    import torch
+
+    output = Path(cfg.output)
+    path = output / "metrics.jsonl"
+    python = Path(sys.prefix) / "share/supermimic/swanlab/bin/python"
+    try:
+        path.touch(exist_ok=True)
+        logger = subprocess.Popen([python, "-I", __file__, output, str(path.stat().st_size)], stdin=subprocess.PIPE)
+    except OSError:
+        logging.exception("SwanLab unavailable, continuing with local JSONL")
+        logger = None
 
     def write(iteration, metrics):
+        nonlocal logger
+        if logger is not None and logger.poll() is not None:
+            logging.error("SwanLab stopped (exit %s). Metrics remain in %s", logger.returncode, path)
+            logger.stdin.close()
+            logger = None
+
         # Transfer the already reduced device scalars in one copy.
         row = {"iteration": iteration}
         tensors = {k: v for k, v in metrics.items() if torch.is_tensor(v)}
@@ -55,18 +76,31 @@ def metric_writer(cfg):
             row.update(zip(tensors, values, strict=True))
         row.update({k: v for k, v in metrics.items() if k not in tensors})
         try:
+            line = json.dumps(row, allow_nan=False) + "\n"
             with path.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(row, allow_nan=False) + "\n")
+                stream.write(line)
+        except (OSError, ValueError, TypeError):
+            logging.exception("Failed to write training metrics to %s", path)
+        try:
             print(f"[{iteration}/{cfg.train.iterations}] {row['Perf/iteration_time']:.3f} s  "
                   f"{row['Perf/total_fps']:.0f} steps/s  WM {row.get('Loss/Dynamics', '-')}  "
                   f"Actor {row.get('Loss/Actor', '-')}", flush=True)
-        except (OSError, ValueError):
-            logging.exception("Failed to write training metrics")
-        if run is not None:
-            _swanlab_call(run.log, row, step=iteration)
+        except OSError:
+            logging.exception("Failed to print training metrics")
 
     try:
         yield write
     finally:
-        if run is not None:
-            _swanlab_call(run.finish)
+        if logger is not None:
+            logger.stdin.close()
+            try:
+                if logger.wait(timeout=15):
+                    logging.error("SwanLab exited with status %s. Metrics remain in %s", logger.returncode, path)
+            except subprocess.TimeoutExpired:
+                logging.warning("SwanLab shutdown timed out. Metrics remain in %s", path)
+                logger.kill()
+                logger.wait()
+
+
+if __name__ == "__main__":
+    _log_to_swanlab(Path(sys.argv[1]), int(sys.argv[2]))

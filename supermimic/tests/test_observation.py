@@ -1,8 +1,9 @@
 """G1 actor and critic share one clean, anchor-relative observation."""
 
 import torch
+from wbt_training.config_values.terrain import wbt_terrain_actor_obs
 
-from supermimic.g1.observation import Context, Reference, add_actor_noise, policy_observations
+from supermimic.g1.observation import Context, Reference, policy_observations
 
 
 def test_reference_and_tracked_links_are_relative_to_the_current_anchor():
@@ -19,15 +20,12 @@ def test_reference_and_tracked_links_are_relative_to_the_current_anchor():
     context = Context(state[:, :3], torch.tensor([0]), torch.zeros(1, 33), p_w, torch.zeros(1, 29), ref)
 
     scan = torch.arange(289)[None] / 289
-    obs_pi, obs_v = policy_observations(state, torch.zeros(1, 29), context, bodies, scan, anchor_id=7)
+    names = tuple(sorted(wbt_terrain_actor_obs.terms))
+    terms, obs_v = policy_observations(state, torch.zeros(1, 29), context, bodies, scan, 7, names)
+    obs_pi = torch.cat(terms, -1)
     assert obs_pi.shape == (1, 449) and obs_v.shape == (1, 575)
     torch.testing.assert_close(obs_pi, obs_v[:, :449])
     torch.testing.assert_close(obs_pi[:, 93:382], scan)
     torch.testing.assert_close(obs_pi[:, -67:-9], torch.cat((q_ref, qd_ref), -1))
     torch.testing.assert_close(obs_pi[:, -9:], torch.tensor([[1., 0., 0., 1., 0., 0., 1., 0., 0.]]))
     torch.testing.assert_close(obs_v[:, 533:536], torch.tensor([[1., 0., 0.]]))
-
-    noisy = add_actor_noise(obs_pi)
-    torch.testing.assert_close(noisy[:, :29], obs_pi[:, :29])
-    torch.testing.assert_close(noisy[:, 93:440], obs_pi[:, 93:440])
-    torch.testing.assert_close(obs_pi, obs_v[:, :449])

@@ -4,11 +4,18 @@ SuperMimic sources and license notices
 Generalized-coordinate integration in geom/kinematics.py adapts the
 SuperMimic update to xyzw rotations and the G1 control period. The LoNG
 implementation of trajectory unrolling and returns lives in
-../thirdparty/supermimic. The return curriculum in g1/reset.py and parameter
-grouping in optimizer.py follow the SuperMimic reset sampler and learner
-utilities. See ../thirdparty/supermimic/LICENSE for Apache-2.0.
+../thirdparty/supermimic. Parameter grouping in optimizer.py follows the
+SuperMimic learner utilities. See ../thirdparty/supermimic/LICENSE for Apache-2.0.
 Repository: https://github.com/HybridRobotics/supermimic
 Commit: abc124c1bd5976341034668af3d12c087f2f1f55
+
+Return-based reset sampling
+----------------------------
+g1/reset.py adapts the SuperVisualMimic return distribution to WBT's
+variant-major timeline and excludes WBT clip-end markers when drawing frames.
+https://github.com/SuperVisualMimic/SuperVisualMimic/blob/main/src/supervisualmimic/runners/reset_sampling.py
+The time bins follow mjlab_research's tracking command.
+https://github.com/HybridRobotics/mjlab_research/blob/dd51a9fcc98791a2f0b018b3c7f71a3eefd5ecdd/src/mjlab/tasks/tracking/mdp/commands.py
 
 Heightmap and CNN design
 ------------------------

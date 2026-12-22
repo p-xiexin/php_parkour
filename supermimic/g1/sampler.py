@@ -8,6 +8,7 @@ from thirdparty.supermimic import PolicyBatch, WorldModelBatch
 from thirdparty.supermimic.replay_buffer import Feature, ReplayBuffer
 
 from .. import NUM_JOINTS, NUM_TRACKED_BODIES
+from .env import physical_parameters
 from .observation import Context, Reference
 
 
@@ -19,7 +20,6 @@ FEATURES = {
     "terminated": Feature((), torch.bool),
     "truncated": Feature((), torch.bool),
     "env_id": Feature((), torch.long),
-    "episode_step": Feature((), torch.long),
     "reference_frame": Feature((), torch.long),
     "previous_action": Feature((NUM_JOINTS,)),
     "aligned_pos_w": Feature((NUM_TRACKED_BODIES, 3)),
@@ -31,11 +31,14 @@ FEATURES = {
 class SamplingData:
     """Static WBT data shared by both samplers. The training loop owns the replay."""
 
-    def __init__(self, cfg, env, frame_scene_ids: Tensor, *, physics_norm: Tensor, com_b: Tensor) -> None:
+    def __init__(self, cfg, env, frame_scene_ids: Tensor, tree) -> None:
         self.window = cfg.world_model.horizon
         self.horizon = cfg.policy.horizon
         self.world_batch = cfg.world_model.batch_size
         self.policy_batch = cfg.policy.batch_size
+        self.action_delay_prob = cfg.policy.action_delay_prob
+        if not 0 <= self.action_delay_prob <= 1:
+            raise ValueError("train.policy.action_delay_prob must be in [0, 1]")
         if not 1 <= self.window <= cfg.replay_capacity or self.horizon < 1:
             raise ValueError("Replay must fit a complete physics window and horizons must be positive")
 
@@ -44,8 +47,6 @@ class SamplingData:
         self.env_ids = torch.arange(env.num_envs, device=self.device)
         self.origins = env.simulator.scene.env_origins
         self.default_joint_pos = env.default_dof_pos.expand(env.num_envs, -1)
-        self.physics_norm = physics_norm.to(self.device).expand(env.num_envs, -1)
-        self.com_b = com_b.to(self.device).expand(env.num_envs, -1, -1)
         self.max_episode_length = int(env.max_episode_length)
 
         command = env.command_manager.get_state("motion_command")
@@ -57,13 +58,19 @@ class SamplingData:
             raise ValueError("Each reference frame needs one terrain scene")
 
         # WBT resets on the marked end frame. Even the bootstrap must precede it.
-        self.clip_start = torch.ones_like(ends)
-        self.clip_start[1:] = ends[:-1] | (self.scene_ids[1:] != self.scene_ids[:-1])
-        clip = self.clip_start.cumsum(0, dtype=torch.int32)
+        clip_start = torch.ones_like(ends)
+        clip_start[1:] = ends[:-1] | (self.scene_ids[1:] != self.scene_ids[:-1])
+        clip = clip_start.cumsum(0, dtype=torch.int32)
         h = self.horizon
         self.has_reference = torch.zeros_like(ends)
         self.has_reference[:-h] = (clip[:-h] == clip[h:]) & ~ends[h:]
+        if cfg.iterations > cfg.wm_only_iterations:
+            if h >= self.max_episode_length:
+                raise ValueError("train.policy.horizon must leave a bootstrap frame before episode timeout")
+            if not self.has_reference.any():
+                raise ValueError("No reference clip fits train.policy.horizon and its bootstrap frame")
         self.offsets = torch.arange(h + 1, device=self.device)[:, None]
+        self.physics_norm, self.com_b = physical_parameters(env, tree)
 
     def context(self, envs: Tensor, frames: Tensor) -> Context:
         return Context(self.origins[envs], self.scene_ids[frames], self.physics_norm[envs], self.com_b[envs])
@@ -71,31 +78,30 @@ class SamplingData:
 
 @torch.no_grad()
 def insert_transition(replay: ReplayBuffer, data: SamplingData, step: TensorDict) -> None:
-    """Insert one step per environment. The caller flags timeouts, pushes and motion resets as truncated."""
+    """Append consecutive real_steps, which mark all terminations and interruptions.
+
+    Call replay.truncate() before an external reset or a gap in collection.
+    """
     frame, episode_step = step["reference_frame"], step["episode_step"]
-    valid = step["observation_valid"] & data.has_reference.index_select(0, frame)
-    valid &= episode_step + data.horizon < data.max_episode_length
-    fields = step.exclude("observation_valid")
-    fields["env_id"], fields["start_valid"] = data.env_ids, valid
+    # A push interrupts physics, but does not invalidate the next imagination start.
+    step["env_id"] = data.env_ids
+    before_timeout = episode_step + data.horizon < data.max_episode_length
+    step["start_valid"] = data.has_reference.index_select(0, frame) & before_timeout
 
-    # TensorDict.copy_at_ can silently broadcast a singleton or cast an index.
-    for key, feature in FEATURES.items():
-        value = fields[key]
-        if value.shape != (replay.num_envs, *feature.shape) or value.dtype != feature.dtype:
-            raise ValueError(f"Unexpected shape or dtype for G1 replay field {key}")
-
-    # A skipped step or an external scene change also closes the preceding window.
-    if replay.step:
-        previous = replay.storage[(replay.step - 1) % replay.capacity]
-        gap = frame.to(replay.device) != previous["reference_frame"] + 1
-        gap |= episode_step.to(replay.device) != previous["episode_step"] + 1
-        replay.truncate(gap | data.clip_start[frame].to(replay.device))
-    replay.insert(fields)
+    # WBT uses fixed buffers. Check once before copy_at_ can broadcast a singleton or cast an index.
+    if replay.step == 0:
+        for key, feature in FEATURES.items():
+            value = step[key]
+            if value.shape != (replay.num_envs, *feature.shape) or value.dtype != feature.dtype:
+                raise ValueError(f"Unexpected shape or dtype for G1 replay field {key}")
+    replay.insert(step)
 
 
-def policy_sampler(storage: TensorDict, candidates, batch_size: int) -> Tensor:
-    """Choose candidate rows uniformly among synchronized starts with H+1 reference frames."""
+def policy_sampler(storage: TensorDict, candidates, batch_size: int) -> Tensor | None:
+    """Draw uniformly from starts with H+1 reference frames before timeout."""
     rows = storage["start_valid"][candidates].nonzero().flatten()
+    if not len(rows):
+        return None
     return rows[torch.randint(len(rows), (batch_size,), device=storage.device)]
 
 
@@ -139,20 +145,24 @@ def reference_sequence(motion, body_ids: Tensor, frames: Tensor, env_origin: Ten
 @torch.no_grad()
 def sample_starts(replay: ReplayBuffer, data: SamplingData) -> TensorDict | None:
     """Sample real starts independently of the physics windows, including immediately after a push."""
-    # LoNG requires exactly B indices from the sampler. Ignore unwritten slots during prefill.
-    if not replay.storage["start_valid"][:replay.step].any():
-        return None
-    starts, _, _ = replay.sample_starts(
+    sampled = replay.sample_starts(
         data.policy_batch, sampler=policy_sampler,
         keys=("state", "env_id", "reference_frame", "previous_action", "aligned_pos_w", "aligned_quat_w"),
     )
+    if sampled is None:
+        return None
+    starts, _, _ = sampled
     return starts.to(data.device)
 
 
 def policy_batch(starts: TensorDict, data: SamplingData) -> PolicyBatch:
     """Gather H+1 reference frames on device, inside the captured update when enabled."""
     envs, frames = starts["env_id"], starts["reference_frame"]
-    context = data.context(envs, frames)._replace(default_joint_pos=data.default_joint_pos[envs])
+    # Sample latency once per trajectory, shared by all joints and all imagined steps.
+    delay_action = torch.rand(len(envs), 1, device=envs.device) < data.action_delay_prob
+    context = data.context(envs, frames)._replace(
+        default_joint_pos=data.default_joint_pos[envs], delay_action=delay_action,
+    )
 
     # Only the first alignment comes from WBT. Later poses depend on the imagined state.
     refs = reference_sequence(data.motion, data.body_ids, frames + data.offsets, context.env_origin)
