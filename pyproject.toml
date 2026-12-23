@@ -25,9 +25,10 @@ swanlab = ["swanlab[dashboard]==0.10.7", "peewee==3.18.3"]
 # ``wbt_training/utils/compat.py`` rewrites the ones that moved. Renaming the
 # package would strand every checkpoint trained so far.
 [tool.setuptools.packages.find]
-include = ["wbt_training*", "supermimic", "supermimic.*", "thirdparty.supermimic"]
+include = ["wbt_training*", "supermimic", "supermimic.*", "thirdparty.supermimic", "thirdparty.supervisualmimic"]
 
 [tool.setuptools.package-data]
 wbt_training = ["training_runs/*.sh"]
 supermimic = ["configs/*.yaml", "NOTICE", "*.md"]
 "thirdparty.supermimic" = ["LICENSE"]
+"thirdparty.supervisualmimic" = ["LICENSE", "NOTICE"]

@@ -4,7 +4,7 @@ from hydra.utils import instantiate
 
 from my_project.losses import actor_loss, critic_loss, wm_loss
 from my_project.task import feedback, integrate, make_frame, to_control
-from thirdparty.supermimic import MimicModel, PolicyBatch, WorldModelBatch
+from thirdparty.supermimic import ActorStep, MimicModel, PolicyBatch, WorldModelBatch
 
 
 class ProjectModel(MimicModel):
@@ -13,9 +13,9 @@ class ProjectModel(MimicModel):
         # The inherited evaluate(obs_v) calls self.critic(obs_v).
         return make_frame(state, memory, context)
 
-    def act(self, frame):
+    def act(self, frame) -> ActorStep:
         action, memory = self.actor(frame.obs_pi, frame.memory)
-        return action, to_control(action), memory
+        return ActorStep(action, to_control(action), memory)
 
     def transition(self, state, control, context):
         # Supervise the prediction and propagate the integrated state.
@@ -32,7 +32,7 @@ def build_algorithm(cfg, actor, critic, wm, optimizers):
         optimizers=optimizers,
         feedback=feedback,  # (frame, action, next_frame) -> reward, done
         wm_loss=wm_loss,  # (prediction, batch) -> scalar
-        actor_loss=actor_loss,  # (J) -> scalar
+        actor_loss=actor_loss,  # (J, auxiliary) -> scalar or (total, terms)
         critic_loss=critic_loss,  # (value, target) -> scalar
     )
 

@@ -17,7 +17,7 @@ def dynamics_loss(prediction: torch.Tensor, batch: WorldModelBatch) -> torch.Ten
     ).square().sum() / prediction.size(1)
 
 
-def policy_loss(J: torch.Tensor) -> torch.Tensor:
-    """Maximize the mean imagined return."""
+def policy_loss(J: torch.Tensor, auxiliary: torch.Tensor | None = None) -> torch.Tensor:
+    """Maximize the mean imagined return without auxiliary supervision."""
     # Differentiable policy objective (SuperMimic, Sec. 3.3, Eq. (2)).
     return -J.mean()

@@ -2,6 +2,7 @@
 
 import os
 import random
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -38,7 +39,7 @@ def restore_rng(state):
         torch.cuda.set_rng_state(state["cuda"])
 
 
-def _save(path: Path, payload):
+def atomic_save(path: Path, payload):
     # Keep the last complete file if a write fails, including a full disk.
     temp = path.with_suffix(".pt.tmp")
     try:
@@ -48,36 +49,38 @@ def _save(path: Path, payload):
         temp.unlink(missing_ok=True)
 
 
-def save_checkpoint(cfg, algo, sampler, progress: Progress, *, actor_ema):
+def save_snapshot(cfg, model, step: int):
+    """Save the live networks for evaluation at the step shown in the training log."""
+    folder = Path(cfg.output) / "snapshots" / str(step)
+    folder.mkdir(parents=True, exist_ok=True)
+    atomic_save(folder / "model.pt", {
+        "model": model.state_dict(), "iteration": step, "config": OmegaConf.to_container(cfg, resolve=True),
+    })
+
+
+def save_checkpoint(cfg, algo, sampler, progress: Progress, *, actor_ema=None):
     output = Path(cfg.output)
     config = OmegaConf.to_container(cfg, resolve=True)
-    policy = actor_ema.state_dict()
-    _save(output / "last.pt", {
-        "model": algo.model.state_dict(), "actor_ema": policy, "progress": asdict(progress), "config": config,
+    state = {
+        "model": algo.model.state_dict(), "progress": asdict(progress), "config": config,
         "optimizers": {name: [opt.state_dict() for opt in group] for name, group in algo.optimizers.items()},
         "sampler": sampler.state_dict(), "rng": rng_state(),
-    })
-    _save(output / "teacher.pt", {
-        "policy": policy, "iteration": progress.iteration, "config": config,
-    })
+    }
+    if actor_ema is not None:
+        state["actor_ema"] = actor_ema.state_dict()
+    atomic_save(output / "last.pt", state)
+    if actor_ema is not None:
+        atomic_save(output / "teacher.pt", {
+            "policy": state["actor_ema"], "iteration": progress.iteration, "config": config,
+        })
 
 
-def load_checkpoint(cfg, algo, sampler, *, actor_ema) -> Progress:
-    """Resume learning, initialize from live weights, or start with the freshly constructed modules."""
+def prepare_resume(cfg):
+    """Recover the exact scene timeline before constructing the simulator."""
     train = cfg.train
-    if train.resume and train.init_from:
-        raise ValueError("Choose either train.resume or train.init_from")
-    if not (train.resume or train.init_from):
-        return Progress()
-    state = torch.load(train.resume or train.init_from, map_location="cpu", weights_only=True)
-    if train.init_from:
-        weights = algo.model.state_dict()
-        for key in weights:
-            if not key.startswith("critic."):
-                weights[key] = state["model"][key]
-        algo.model.load_state_dict(weights)
-        actor_ema.load_state_dict(algo.model.actor.state_dict())
-        return Progress()
+    path = Path(train.resume).expanduser().resolve()
+    # Map tensor storage without reading the model or optimizer weights at this stage.
+    state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
 
     # A reordered registry can keep exactly the same number of bins while changing every bin's meaning.
     saved_cfg = OmegaConf.create(state["config"])
@@ -87,8 +90,21 @@ def load_checkpoint(cfg, algo, sampler, *, actor_ema) -> Progress:
         raise ValueError("Resume requires the same registry order, num_variants and bin_seconds. "
                          "Use train.init_from to start with a different motion timeline.")
 
+    train.resume = str(path)
+    OmegaConf.update(train, "resume_iteration", state["progress"]["iteration"], force_add=True)
+    cfg.holosoma.split = saved_cfg.holosoma.get("split")
+    if cfg.holosoma.split is None:
+        warnings.warn("No saved motion split. Using the current registry order for resume.", stacklevel=2)
+
+
+def load_checkpoint(cfg, algo, sampler, *, actor_ema=None) -> Progress:
+    """Restore the complete training state after the simulation and optimizers are ready."""
+    if not cfg.train.resume:
+        return Progress()
+    state = torch.load(cfg.train.resume, map_location="cpu", weights_only=True)
     algo.model.load_state_dict(state["model"])
-    actor_ema.load_state_dict(state["actor_ema"])
+    if actor_ema is not None:
+        actor_ema.load_state_dict(state["actor_ema"])
     for name, group in algo.optimizers.items():
         for opt, saved in zip(group, state["optimizers"][name], strict=True):
             # Keep configured fixed rates and the shared Actor tensor. The next policy step schedules it.

@@ -5,28 +5,12 @@ from functools import partial
 import torch
 from torch import Tensor
 
-from .. import NUM_JOINTS
-from ..geom.rotations import (
-    quat_apply, quat_error_magnitude, quat_inverse, quat_mul, quat_norm, quat_rotate_inverse, yaw_angle,
+from ... import NUM_JOINTS
+from ...g1.env import standing_error
+from ...geom.rotations import (
+    align_reference, quat_error_magnitude, quat_inverse, quat_mul, quat_norm, quat_rotate_inverse, yaw_angle,
 )
 from .observation import Frame
-
-
-def standing_error(q, ref, *, leg_count, body_ids, linear_speed, angular_speed):
-    """Track the reference legs only while the reference pelvis, ankles and legs are still."""
-    # STOP can start during the final stride. Never gate the penalty on the robot's own motion.
-    v, omega = ref.body_lin_vel_w, ref.body_ang_vel_w
-    still = ref.joint_vel[..., :leg_count].abs().amax(-1) < angular_speed
-    for i in body_ids:
-        still = still & (v[..., i, :].square().sum(-1) < linear_speed**2)
-        still = still & (omega[..., i, :].square().sum(-1) < angular_speed**2)
-    error = q[..., :leg_count] - ref.joint_pos[..., :leg_count]
-    return still * error.square().sum(-1)
-
-
-def stand_still(env, **params):
-    """Holosoma applies weight and dt after evaluating this term."""
-    return standing_error(env.simulator.dof_pos, env.command_manager.get_state("motion_command"), **params)
 
 
 def bind_reward(env, gamma: float):
@@ -71,16 +55,9 @@ def _aligned_reference(frame: Frame, anchor_id: int) -> tuple[Tensor, Tensor]:
 
     ref = frame.context.reference
     p_w, quat_w_b = frame.bodies[:2]
-    p_ref_w = ref.body_pos_w[..., anchor_id, :]
     delta = quat_mul(quat_w_b[..., anchor_id, :], quat_inverse(ref.body_quat_w[..., anchor_id, :]))
-    half_yaw = yaw_angle(quat_norm(delta)) / 2
-    zero = torch.zeros_like(half_yaw)
-    alignment = torch.stack((zero, zero, half_yaw.sin(), half_yaw.cos()), -1).unsqueeze(-2)
-
-    # Match the anchor's horizontal position and heading while retaining the reference height.
-    origin = torch.cat((p_w[..., anchor_id, :2], p_ref_w[..., 2:]), -1)
-    offsets = ref.body_pos_w - p_ref_w.unsqueeze(-2)
-    return origin.unsqueeze(-2) + quat_apply(alignment, offsets), quat_mul(alignment, ref.body_quat_w)
+    return align_reference(ref.body_pos_w, ref.body_quat_w, anchor_id, p_w[..., anchor_id, :],
+                           yaw_angle(quat_norm(delta)))
 
 
 def reward_and_termination(
@@ -121,7 +98,7 @@ def reward_and_termination(
     reward = reward + joint_limit_weight * violation.sum(-1)
     reward = reward + standing_weight * leg_error(q, ref)
 
-    # Soft PHP bad-tracking termination uses the largest threshold-normalized error.
+    # Soft PHP termination uses the largest threshold-normalized tracking error.
     gravity = torch.zeros_like(anchor_error)
     gravity[..., 2] = -1.
     gravity_ref = quat_rotate_inverse(ref_quat, gravity)

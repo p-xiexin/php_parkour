@@ -3,7 +3,8 @@
 import torch
 from wbt_training.config_values.terrain import wbt_terrain_actor_obs
 
-from supermimic.g1.observation import Context, Reference, policy_observations
+from supermimic.g1.sampler import Reference
+from supermimic.models.mimic.observation import Context, policy_observations
 
 
 def test_reference_and_tracked_links_are_relative_to_the_current_anchor():

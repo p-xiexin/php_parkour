@@ -19,16 +19,22 @@ from torch import nn
 
 from supermimic.g1.env import TaskStats, prioritize_failure, real_steps, refresh_after_motion_step
 from supermimic.g1.reset import ReturnSampler
-from supermimic.g1.scene import prepare_scene
-from supermimic.trainer import Trainer
-from supermimic.utils.checkpoint import Progress, load_checkpoint, save_checkpoint
+from supermimic.g1.scene import prepare_php5_scene, prepare_scene
+from supermimic.trainers.base import BaseTrainer
+from supermimic.trainers.mimic import MimicTrainer
+from supermimic.utils.checkpoint import Progress, load_checkpoint, prepare_resume, save_checkpoint
 from supermimic.utils.logging import _log_to_swanlab, metric_writer
 
 
 def test_entry_point_leaves_warp_loading_to_isaacsim():
     # Other tests import the terrain kernels, so check startup in a fresh interpreter.
-    subprocess.run([sys.executable, "-c", "import sys, supermimic.train; assert 'warp' not in sys.modules"],
-                   check=True)
+    subprocess.run([sys.executable, "-c", """
+import sys, supermimic.train
+assert 'warp' not in sys.modules
+import supermimic.trainers.mimic
+assert 'supermimic.models.visual' not in sys.modules
+assert 'supermimic.g1.php5' not in sys.modules
+"""], check=True)
 
 
 def test_scene_preserves_one_original_clip_per_terrain_variant(tmp_path):
@@ -45,9 +51,10 @@ def test_scene_preserves_one_original_clip_per_terrain_variant(tmp_path):
     boxes = np.array([[[.5, y, .1, 1., 0., 0., 0., .2, .3, .2] for y in (1., 1.5)]])
     np.save(source / "step_terrain.npy", boxes)
     host = SimpleNamespace(registry=source.as_uri(), num_variants=2)
-    ids, bounds, names = prepare_scene(host, tmp_path)
-    assert names == ["low_step"]
-    assert ids.tolist() == [0, 0, 1, 1] and bounds.shape == (2, 2, 2)
+    scene = prepare_scene(host, tmp_path)
+    assert scene.boxes.shape == (2, 1, 10)
+    assert scene.task_names == ["low_step"]
+    assert scene.scene_ids.tolist() == [0, 0, 1, 1] and scene.bounds.shape == (2, 2, 2)
     with np.load(tmp_path / "motion.npz") as motion:
         assert motion["motion_ends"].tolist() == [False, True, False, True]
         root = motion["body_pos_w"][:, 0]
@@ -56,6 +63,58 @@ def test_scene_preserves_one_original_clip_per_terrain_variant(tmp_path):
     mesh = trimesh.load(tmp_path / "terrain.obj", process=False)
     centers = mesh.vertices.reshape(-1, 8, 3)[1:].mean(1)
     np.testing.assert_allclose(centers - root[::2], boxes[0, :, :3] - pos[0], atol=1e-6)
+    np.testing.assert_allclose(scene.boxes[:, 0, :3], centers, atol=1e-6)
+    np.testing.assert_allclose(scene.boxes[:, 0, 3:], boxes[0, :, 3:])
+
+
+def test_saved_split_keeps_php5_and_teacher_timelines_when_new_clips_arrive(tmp_path, visual_cfg, monkeypatch):
+    host = visual_cfg.holosoma
+    source = tmp_path / "motions-low-step"
+    host.registry = source.as_uri()
+    clips = source / "steps"
+    clips.mkdir(parents=True)
+    pos = np.zeros((2, 1, 3))
+    quat = np.tile([1., 0., 0., 0.], (2, 1, 1))
+
+    def add_motion(name, index):
+        np.savez(clips / f"{name}_motion.npz", fps=50, joint_names=["joint"], body_names=["pelvis"],
+                 joint_pos=np.column_stack((pos[:, 0], quat[:, 0], [index, index])), joint_vel=np.zeros((2, 7)),
+                 body_pos_w=pos, body_quat_w=quat, body_lin_vel_w=pos, body_ang_vel_w=pos,
+                 vel_cmd=np.eye(15)[[index, index]])
+        np.save(clips / f"{name}_terrain.npy", [[[1., 0., .1, 1., 0., 0., 0., 1., 1., i + 1.] for i in range(10)]])
+
+    for i in range(6):
+        add_motion(i, i)
+    scene = prepare_php5_scene(host, tmp_path)
+    host.split = scene.split
+    assert host.split[0][4].motion == "steps/4_motion.npz" and host.split[0][4].terrain == "steps/4_terrain.npy"
+    OmegaConf.save(visual_cfg, tmp_path / "config.yaml")
+    visual_cfg.output = str(tmp_path)
+    save_checkpoint(visual_cfg, SimpleNamespace(model=nn.Linear(1, 1), optimizers={}), nn.Identity(), Progress(8))
+
+    # Sorting the directory again would move a training clip (3) into the test set.
+    add_motion("-1", 6)
+    restored = OmegaConf.load(tmp_path / "config.yaml")
+    test = prepare_php5_scene(restored.holosoma, tmp_path, evaluation=True)
+    assert test.clip_names == ["4_motion"]
+    torch.testing.assert_close(test.boxes[:, 0, 9], torch.tensor([9., 10.]))
+
+    monkeypatch.chdir(tmp_path)
+    host.split, visual_cfg.train.resume = None, "last.pt"
+    prepare_resume(visual_cfg)
+    assert visual_cfg.train.resume == str(tmp_path / "last.pt")
+    assert visual_cfg.train.resume_iteration == 8
+    assert prepare_php5_scene(host, tmp_path).clip_names == scene.clip_names
+    prepare_scene(host, tmp_path)
+    with np.load(tmp_path / "motion.npz") as teacher:
+        np.testing.assert_array_equal(teacher["joint_pos"][::2, -1], np.tile(np.arange(6), host.num_variants))
+
+
+@pytest.mark.parametrize("prepare", (prepare_scene, prepare_php5_scene))
+def test_training_variants_cannot_include_eval_terrain(prepare, tmp_path, g1_cfg):
+    g1_cfg.holosoma.num_variants = 9
+    with pytest.raises(ValueError, match="reserved for evaluation"):
+        prepare(g1_cfg.holosoma, tmp_path)
 
 
 def test_motion_step_refreshes_root_and_invalidates_only_teleported_scans():
@@ -64,10 +123,11 @@ def test_motion_step_refreshes_root_and_invalidates_only_teleported_scans():
     root = torch.zeros(3, 13)
     root[:, 6] = 1.
     sim = SimpleNamespace(scene=SimpleNamespace(sensors={"height_scanner": scanner}), base_quat=root[:, 3:7])
-    env = SimpleNamespace(simulator=sim, episode_length_buf=torch.tensor([17, 0, 23]),
+    env = SimpleNamespace(simulator=sim, action_manager=Mock(), episode_length_buf=torch.tensor([17, 0, 23]),
                           command_manager=SimpleNamespace(get_state=lambda name: command),
                           base_quat=torch.zeros(3, 4))
     refresh_after_motion_step(env)
+    env.action_manager.reset.assert_not_called()
     torch.testing.assert_close(env.base_quat[:2], sim.base_quat[:2])
     assert not env.base_quat[2].any()
     assert scanner.reset.call_args.args[0].tolist() == [0, 1]
@@ -120,7 +180,7 @@ def test_frame_end_precedes_failure_timeout_motion_reset_and_push():
         advance(torch.zeros(n, 29))
     assert obs[:, 0].tolist() == [-10., -10., -10., -10., 1.]
     assert transition["terminated"].tolist() == [True, False, False, False, False]
-    assert transition["truncated"].tolist() == [False, True, True, True, False]
+    assert transition["physics_end"].tolist() == [True, True, True, True, False]
     frames, _, failures, wraps, timeouts = command.adaptive_timesteps_sampler.record.call_args_list[0].args
     torch.testing.assert_close(frames, torch.arange(n))
     torch.testing.assert_close(failures, torch.arange(n) == 0)
@@ -132,36 +192,76 @@ def test_frame_end_precedes_failure_timeout_motion_reset_and_push():
     torch.testing.assert_close(transition["reference_frame"], torch.arange(n))
 
 
-def test_only_reward_and_length_follow_the_last_100_completed_episodes(monkeypatch):
-    trainer = Trainer.__new__(Trainer)
+def test_throughput_counts_only_samples_collected_after_resume_and_prefill(monkeypatch):
+    trainer = MimicTrainer.__new__(MimicTrainer)
     trainer.cfg = OmegaConf.create({
-        "train": {"iterations": 5, "prefill_steps": 0, "utd": 1, "save_every": 5},
+        "train": {"iterations": 5, "prefill_steps": 3, "utd": .4, "save_every": 5},
+        "log": {"every": 2},
+    })
+    trainer.progress = Progress(iteration=2, num_samples=100)
+    trainer.device = torch.device("cpu")
+    trainer.env = SimpleNamespace(num_envs=4)
+    trainer.metrics = TensorAverageMeterDict()
+    trainer.task_stats = TaskStats(["low_step"], torch.zeros(1, dtype=torch.long), 10.)
+    trainer.algo = trainer.reset_sampler = trainer.actor_ema = None
+    trainer.learn = Mock()
+
+    trainer.actor_obs = torch.zeros(4, 1)
+    trainer.model = SimpleNamespace(actor=nn.Identity(), update_stats=Mock())
+    trainer.task_stats.collect = Mock()
+    trainer.replay, trainer.data = Mock(), Mock()
+    step = {"state": trainer.actor_obs, "control": trainer.actor_obs}
+    advance = Mock(return_value=(trainer.actor_obs, step, None, {}))
+    monkeypatch.setattr("supermimic.trainers.mimic.real_steps", lambda env: nullcontext(advance))
+    monkeypatch.setattr("supermimic.trainers.mimic.insert_transition", Mock())
+    monkeypatch.setattr("supermimic.trainers.base.save_checkpoint", Mock())
+    clock = iter(range(9))
+    monkeypatch.setattr("supermimic.trainers.base.perf_counter", clock.__next__)
+    rows = {}
+    trainer.train(rows.__setitem__)
+    # UTD 0.4 collects 2, 3, 2 steps after prefill. Each iteration takes two seconds.
+    assert advance.call_count == 10
+    assert trainer.progress.collection_remainder == .5
+    assert list(rows) == [4, 5]
+    assert [row["Train/num_samples"] for row in rows.values()] == [132, 140]
+    assert [row["Perf/iteration_time"] for row in rows.values()] == [2., 2.]
+    assert [row["Perf/total_fps"] for row in rows.values()] == [5., 4.]
+
+
+def test_only_reward_and_length_follow_the_last_100_completed_episodes(monkeypatch):
+    trainer = MimicTrainer.__new__(MimicTrainer)
+    cfg = OmegaConf.create({
+        "train": {"iterations": 5, "prefill_steps": 0, "utd": 1, "save_every": 5,
+                  "replay_capacity": 2, "cuda_graph": False, "resume": None, "init_from": None},
         "log": {"every": 1},
     })
-    trainer.env = SimpleNamespace(num_envs=110, max_episode_length_s=10.)
-    trainer.data = SimpleNamespace(device=torch.device("cpu"))
-    trainer.model, trainer.actor_obs = Mock(actor=nn.Identity()), torch.zeros(110, 1)
-    trainer.task_stats = TaskStats(["low_step"], torch.tensor([0]), trainer.env.max_episode_length_s)
+    env = SimpleNamespace(num_envs=110, device="cpu", max_episode_length_s=10., command_manager=Mock())
+    env.command_manager.get_state.return_value.motion.motion_idxs = torch.tensor([0])
+    BaseTrainer.__init__(trainer, cfg, env, SimpleNamespace(task_names=["low_step"]), {})
+    trainer.data = None
+    trainer.model = SimpleNamespace(actor=nn.Identity(), update_stats=Mock())
+    trainer.actor_obs = torch.zeros(110, 1)
     trainer.actor_ema = nn.Identity()
-    trainer.replay, trainer.algo, trainer.reset_sampler = None, None, None
-    trainer.progress, trainer.metrics = Progress(), TensorAverageMeterDict()
+    trainer.algo, trainer.reset_sampler = None, None
+    trainer.progress = Progress()
     trainer.learn = lambda: trainer.metrics.add({"Loss/Actor": torch.tensor(float(trainer.progress.iteration))})
     batches = iter([(1, 0), (1, 80), (81, 30), (111, 0), (111, 110)])
+    state = torch.zeros(110, 71)
 
     def advance(action):
         torch.testing.assert_close(action, trainer.actor_obs)
         start, count = next(batches)
         ids = torch.arange(110)
         done = ids < count
-        timeout = done & (ids % 2 == 0)
-        step = {"episode_step": 2 * (ids + start), "terminated": done & ~timeout, "truncated": timeout,
-                "state": action, "control": action, "reference_frame": torch.zeros_like(ids)}
+        timeout = done & (ids % 3 == 0)
+        step = {"episode_step": 2 * (ids + start), "terminated": done & ~timeout,
+                "state": state, "control": action, "reference_frame": torch.zeros_like(ids)}
         episode = {"rew_tracking": (ids[done] + start) / 10} if count else {}
         return action, step, done, {"episode": episode, "to_log": {}}
 
-    monkeypatch.setattr("supermimic.trainer.real_steps", lambda env: nullcontext(advance))
-    monkeypatch.setattr("supermimic.trainer.insert_transition", Mock())
-    monkeypatch.setattr("supermimic.trainer.save_checkpoint", Mock())
+    monkeypatch.setattr("supermimic.trainers.mimic.real_steps", lambda env: nullcontext(advance))
+    monkeypatch.setattr("supermimic.trainers.mimic.insert_transition", Mock())
+    monkeypatch.setattr("supermimic.trainers.base.save_checkpoint", Mock())
     rows = {}
     trainer.train(rows.__setitem__)
     assert list(rows) == [1, 2, 3, 4, 5]
@@ -172,8 +272,9 @@ def test_only_reward_and_length_follow_the_last_100_completed_episodes(monkeypat
     assert [row["Episode/completed"] for row in rows.values()] == [0, 80, 30, 0, 110]
     assert [row["Loss/Actor"] for row in rows.values()] == [0, 1, 2, 3, 4]
     assert rows[3]["Env/rew_tracking"] == pytest.approx(9.55)
-    assert rows[3]["Env/low_step_samples"] == 110 and rows[3]["Env/low_step_failures"] == 15
-    assert rows[3]["Episode/termination_rate"] == rows[3]["Episode/timeout_rate"] == .5
+    assert rows[3]["Env/low_step_samples"] == 110 and rows[3]["Env/low_step_failures"] == 20
+    assert rows[3]["Episode/termination_rate"] == pytest.approx(2 / 3)
+    assert rows[3]["Episode/timeout_rate"] == pytest.approx(1 / 3)
     assert "Episode/termination_rate" not in rows[4]
 
 
@@ -245,7 +346,7 @@ def test_resume_rebuilds_reset_probabilities_without_counting_an_extra_window():
 
 
 def test_lr_and_ema_follow_only_completed_policy_updates(monkeypatch):
-    trainer = Trainer.__new__(Trainer)
+    trainer = MimicTrainer.__new__(MimicTrainer)
     trainer.task_stats = Mock()
     trainer.cfg = OmegaConf.create({"train": {
         "wm_only_iterations": 1, "world_updates_per_iteration": 2, "lr": .0002,
@@ -258,9 +359,9 @@ def test_lr_and_ema_follow_only_completed_policy_updates(monkeypatch):
     trainer.progress, trainer.metrics = Progress(), TensorAverageMeterDict()
     trainer.replay = trainer.data = None
     trainer.update_world = lambda _: {"Loss/World": torch.tensor(0.)}
-    monkeypatch.setattr("supermimic.trainer.sample_windows", lambda *_: torch.zeros(2))
+    monkeypatch.setattr("supermimic.trainers.mimic.sample_windows", lambda *_: torch.zeros(2))
     starts = iter([None, 3., 5., 7.])
-    monkeypatch.setattr("supermimic.trainer.sample_starts", lambda *_: next(starts))
+    monkeypatch.setattr("supermimic.trainers.mimic.sample_starts", lambda *_: next(starts))
 
     @torch.no_grad()
     def update_policy(value):
@@ -317,6 +418,8 @@ def test_resume_restores_learning_state_and_keeps_last_on_failed_write(tmp_path,
     actor_ema.weight.zero_()
     sampler = _return_sampler()
     cfg.train.resume = str(tmp_path / "last.pt")
+    with pytest.warns(UserWarning, match="No saved motion split"):
+        prepare_resume(cfg)
     assert load_checkpoint(cfg, algo, sampler, actor_ema=actor_ema) == progress
     sampler.init_buffers()
     assert sampler.value[1] == 3.
@@ -334,14 +437,13 @@ def test_resume_restores_learning_state_and_keeps_last_on_failed_write(tmp_path,
     for key, value in (("holosoma.num_variants", 4), ("train.reset_sampling.bin_seconds", .25)):
         changed = OmegaConf.merge(cfg, OmegaConf.from_dotlist([f"{key}={value}"]))
         with pytest.raises(ValueError, match=key.split(".")[-1]):
-            load_checkpoint(changed, algo, sampler, actor_ema=actor_ema)
+            prepare_resume(changed)
     cfg.holosoma.registry = "high, low"
     with pytest.raises(ValueError, match="registry order"):
-        load_checkpoint(cfg, algo, sampler, actor_ema=actor_ema)
-    cfg.train.init_from, cfg.train.resume = cfg.train.resume, None
+        prepare_resume(cfg)
+    cfg.train.resume = None
     assert load_checkpoint(cfg, algo, sampler, actor_ema=actor_ema) == Progress()
     assert sampler.value[1] == sampler.v_max
-    torch.testing.assert_close(actor_ema.state_dict(), model.actor.state_dict())
 
     def fail_save(data, path):
         path.write_bytes(b"partial")

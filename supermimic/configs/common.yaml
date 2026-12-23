@@ -1,0 +1,63 @@
+output: ${hydra:runtime.cwd}/work/supermimic/${run_name}
+
+holosoma:
+  registry: >-
+    file://${oc.env:HOME}/.cache/php-parkour/motions-locomotion,
+    file://${oc.env:HOME}/.cache/php-parkour/motions-low-step,
+    file://${oc.env:HOME}/.cache/php-parkour/motions-high-step,
+    file://${oc.env:HOME}/.cache/php-parkour/motions-low-climb-76,
+    file://${oc.env:HOME}/.cache/php-parkour/motions-high-climb-76
+  num_envs: 4096
+  num_variants: 8  # Train on variants 0-7, reserve 8 and 9 for evaluation.
+  split: null  # Filled with ordered motion and terrain paths when the scene is built.
+  headless: true
+
+train:
+  seed: 42
+  replay_capacity: 1000
+  lr: 0.0002
+  compile: true
+  reset_sampling:
+    bin_seconds: 0.2
+    horizon: 20
+    memory: 256
+    steepness: 25.0
+    explore: 0.5
+    keep: 0.1
+  world_model:
+    batch_size: 2048
+  policy:
+    batch_size: 4096
+    horizon: 32
+    gamma: 0.99
+    lam: 0.95
+    critic_epochs: 5
+    critic_mini_batches: 4
+  save_every: 1000
+  resume: null
+  init_from: null
+
+evaluation:
+  task:
+    _target_:
+      supermimic.g1.php5.build_experiment
+    evaluation: true
+
+wm_loss:
+  _target_:
+    supermimic.models.loss.world_model_loss
+  _partial_: true
+  root_position_scale: 0.01
+  root_orientation_scale: 0.02
+  joint_position_scale: 0.1
+  joint_velocity_scale: 3.14
+
+log:
+  online: true
+  project: php-supermimic
+
+hydra:
+  run:
+    dir: ${output}/hydra
+  job:
+    chdir: false

@@ -12,39 +12,23 @@ from holosoma.config_values.wbt.g1.command import motion_config
 from holosoma.config_values.wbt.g1.reward import g1_29dof_wbt_reward
 from holosoma.config_values.wbt.g1.termination import g1_29dof_wbt_termination
 from hydra.utils import instantiate
-from omegaconf import OmegaConf
 from tensordict import TensorDict
 from wbt_training.config_values import experiment as presets
 from wbt_training.config_values.terrain import wbt_terrain_actor_obs
 
-from supermimic.g1.env import build_experiment
-from supermimic.g1.model import G1Model, _RunningNorm
-from supermimic.g1.observation import Context, Frame, Reference
-from supermimic.g1.reward import bind_reward, stand_still
+from supermimic.g1.body import load_tree
+from supermimic.g1.env import build_experiment, stand_still
+from supermimic.g1.sampler import Reference
 from supermimic.geom.rotations import axis_angle_to_quat
+from supermimic.models.mimic.model import G1Model
+from supermimic.models.mimic.observation import Context, Frame
+from supermimic.models.mimic.reward import bind_reward
 from supermimic.optimizer import build_optimizers
-from thirdparty.supermimic import CapturedUpdate, PolicyBatch, SuperMimic, WorldModelBatch, frozen
+from supermimic.trainers.mimic import MimicTrainer
+from thirdparty.supermimic import ActorStep, CapturedUpdate, PolicyBatch, SuperMimic, WorldModelBatch, frozen
 
 
 PACKAGE = Path(__file__).resolve().parents[1]
-
-
-def test_running_norm_resumes_with_unequal_batches_and_a_constant_channel():
-    samples = torch.tensor([[2., 3.], [-2., 3.], [6., 3.], [2., 3.], [7., 3.]])
-    norm = _RunningNorm(2)
-    norm.update(samples[:4].reshape(2, 2, 2))
-    restored = _RunningNorm(2)
-    restored.load_state_dict(norm.state_dict())
-    restored.update(samples[4:])
-
-    restored.eval()
-    restored.update(samples)
-    assert restored.count == len(samples)
-    x = torch.tensor([[1., 4.]], requires_grad=True)
-    scale = samples.std(0, unbiased=False) + 1e-2
-    y = restored(x)
-    torch.testing.assert_close(y, (x - samples.mean(0)) / scale)
-    torch.testing.assert_close(torch.autograd.grad(y.sum(), x)[0], scale.reciprocal()[None])
 
 
 def _environment():
@@ -69,25 +53,53 @@ def _environment():
     )
 
 
-def test_experiment_binds_wbt_resets_and_applies_task_overrides(tmp_path, monkeypatch):
-    cfg = OmegaConf.load(PACKAGE / "configs/g1.yaml")
-    cfg.run_name, cfg.output = "test", str(tmp_path)
-    cfg.holosoma.push_interval_s = [3., 6.]
-    cfg.holosoma.reward_sigmas.motion_global_body_lin_vel = .7
-    preset = getattr(presets, cfg.holosoma.preset)
+def _scene():
+    boxes = torch.tensor([[[.45, 0., .1, 1., 0., 0., 0., .4, 2., .2]]])
+    return SimpleNamespace(boxes=boxes, bounds=torch.tensor([[[-2., -2.], [2., 2.]]]))
+
+
+def test_teacher_warm_start_keeps_new_critic_and_copies_loaded_actor_to_ema(g1_cfg, tmp_path, monkeypatch):
+    g1_cfg.train.init_from = str(tmp_path / "model.pt")
+    g1_cfg.train.compile, g1_cfg.holosoma.num_variants = False, 1
+    env, scene = _environment(), _scene()
+    env.num_envs, env.max_episode_length_s = 1, 10.
+    scene.task_names, scene.scene_ids = ["low_step"], torch.zeros(60, dtype=torch.long)
+    command = env.command_manager.get_state("motion_command")
+    command.motion = SimpleNamespace(time_step_total=60, motion_idxs=scene.scene_ids, motion_ends=torch.arange(60) == 59)
+    env.command_manager.get_state = lambda _: command
+    env.reset_all = lambda: {"actor_obs": torch.zeros(1, 449)}
+    monkeypatch.setattr("supermimic.trainers.mimic.SamplingData", lambda *_: None)
+
+    model = G1Model(g1_cfg.model, env, scene, load_tree(env))
+    weights = {name: x.new_full((), 3).expand_as(x) for name, x in model.state_dict().items()}
+    torch.save({"model": weights}, g1_cfg.train.init_from)
+    trainer = instantiate(g1_cfg.trainer, g1_cfg, env, scene)
+    assert isinstance(trainer, MimicTrainer)
+    assert trainer.progress.iteration == 0
+    assert not (next(trainer.model.critic.parameters()) == 3).all()
+    assert (next(trainer.model.actor.parameters()) == 3).all()
+    assert (next(trainer.model.wm.parameters()) == 3).all()
+    torch.testing.assert_close(trainer.actor_ema.state_dict(), trainer.model.actor.state_dict())
+
+
+def test_experiment_binds_wbt_resets_and_applies_task_overrides(g1_cfg, tmp_path, monkeypatch):
+    g1_cfg.run_name, g1_cfg.output = "test", str(tmp_path)
+    g1_cfg.holosoma.push_interval_s = [3., 6.]
+    g1_cfg.holosoma.reward_sigmas.motion_global_body_lin_vel = .7
+    preset = getattr(presets, g1_cfg.holosoma.preset)
     original = preset.command.setup_terms["motion_command"].params["motion_config"]
-    monkeypatch.setattr("supermimic.g1.env.prepare_scene", lambda *_: (None, None, []))
-    experiment, *_ = build_experiment(cfg, tmp_path)
+    monkeypatch.setattr("supermimic.g1.env.prepare_scene", lambda *_, **kw: None)
+    experiment, *_ = instantiate(g1_cfg.task, g1_cfg, tmp_path)
     motion = experiment.command.setup_terms["motion_command"].params["motion_config"]
     assert motion.use_adaptive_timesteps_sampler
     assert motion.adaptive_alpha == original.adaptive_alpha
     assert experiment.command.reset_terms["prioritize_failure"].func == "supermimic.g1.env:prioritize_failure"
     push = experiment.randomization.setup_terms["push_randomizer_state"].params
-    assert push["push_interval_s"] == list(cfg.holosoma.push_interval_s)
+    assert push["push_interval_s"] == list(g1_cfg.holosoma.push_interval_s)
 
     env = _environment()
     env.reward_manager.cfg = experiment.reward
-    gamma = cfg.train.policy.gamma
+    gamma = g1_cfg.train.policy.gamma
     reward, v_max = bind_reward(env, gamma)
     p, action = torch.zeros(1, 14, 3), torch.zeros(1, 29)
     quat = axis_angle_to_quat(p)
@@ -100,13 +112,13 @@ def test_experiment_binds_wbt_resets_and_applies_task_overrides(tmp_path, monkey
     # One sigma of velocity error on every link scales just this reward by exp(-1).
     term = experiment.reward.terms["motion_global_body_lin_vel"]
     velocity = p.clone()
-    velocity[..., 0] = cfg.holosoma.reward_sigmas.motion_global_body_lin_vel
+    velocity[..., 0] = g1_cfg.holosoma.reward_sigmas.motion_global_body_lin_vel
     value, _ = reward(frame, action, frame._replace(bodies=(p, quat, velocity, p)))
     torch.testing.assert_close(value, perfect + env.dt * term.weight * torch.expm1(torch.tensor(-1.)))
 
-    cfg.holosoma.push_interval_s = [.5, 1.]
+    g1_cfg.holosoma.push_interval_s = [.5, 1.]
     with pytest.raises(ValueError, match="push_interval_s"):
-        build_experiment(cfg, tmp_path)
+        build_experiment(g1_cfg, tmp_path)
 
 
 def test_standing_reward_matches_real_and_imagined_tracking_and_only_moves_legs():
@@ -169,15 +181,13 @@ def test_rotation_reward_counts_each_tracked_body_once():
     torch.testing.assert_close(torch.autograd.grad(value.sum(), angle), torch.autograd.grad(expected.sum(), angle))
 
 
-def test_actor_noise_follows_php_term_names_without_changing_critic_or_bootstrap():
+def test_actor_noise_follows_php_term_names_without_changing_critic_or_bootstrap(g1_cfg):
     env = _environment()
     group = wbt_terrain_actor_obs
     # Change declaration order and enable noise for only one of the two 3D velocities.
     terms = {k: replace(v, noise=.3 if k == "base_lin_vel" else 0.) for k, v in reversed(group.terms.items())}
     env.observation_manager.cfg.groups["actor_obs"] = replace(group, terms=terms, enable_noise=True)
-    height = torch.zeros(2, 17, 17)
-    terrain = SimpleNamespace(scan=lambda *_: (height, torch.ones_like(height, dtype=torch.bool)))
-    model = G1Model(OmegaConf.load(PACKAGE / "configs/g1.yaml").model, env, terrain)
+    model = G1Model(g1_cfg.model, env, _scene(), load_tree(env))
     state = torch.zeros(2, 71)
     state[:, 6] = 1.
     state[:, 7:10] = 1.
@@ -187,7 +197,7 @@ def test_actor_noise_follows_php_term_names_without_changing_critic_or_bootstrap
                       delay_action=torch.zeros(2, 1, dtype=torch.bool))
     with torch.random.fork_rng(devices=[]):
         rng = torch.get_rng_state()
-        frame = model.observe(state, q, context)
+        frame = model.observe(state, memory=q, context=context)
         assert torch.equal(rng, torch.get_rng_state())
         clean = frame.obs_v.clone()
         torch.testing.assert_close(clean[:, 29:32], state[:, 10:13])
@@ -195,14 +205,14 @@ def test_actor_noise_follows_php_term_names_without_changing_critic_or_bootstrap
         expected = clean[:, :449].clone()
         with torch.random.fork_rng(devices=[]):
             expected[:, 32:35] += (2 * torch.rand(2, 3) - 1) * .3
-        torch.testing.assert_close(model.act(frame)[0], model.actor(expected))
+        torch.testing.assert_close(model.act(frame).action, model.actor(expected))
         torch.testing.assert_close(frame.obs_v, clean)
 
 
-def test_imagined_delay_preserves_raw_actions_and_routes_pd_gradients_one_step_back():
+def test_imagined_delay_preserves_raw_actions_and_routes_pd_gradients_one_step_back(g1_cfg):
     env = _environment()
     env.observation_manager.cfg.groups["actor_obs"] = replace(wbt_terrain_actor_obs, enable_noise=False)
-    model = G1Model(OmegaConf.load(PACKAGE / "configs/g1.yaml").model, env, heightmap=None)
+    model = G1Model(g1_cfg.model, env, _scene(), load_tree(env))
     with torch.no_grad():
         model.actor.network[-1].weight.zero_()
         model.actor.network[-1].bias.fill_(.1)
@@ -212,28 +222,29 @@ def test_imagined_delay_preserves_raw_actions_and_routes_pd_gradients_one_step_b
     nominal = torch.full_like(previous, .3)
     context = Context(None, None, None, None, default_joint_pos=nominal, delay_action=delay)
     frame = Frame((torch.zeros(2, 449),), None, None, previous, None, context)
-    action, targets, memory = model.act(frame)
-    torch.testing.assert_close(targets, nominal + .25 * torch.tensor([[-.2], [.1]]))
-    torch.testing.assert_close(memory, torch.full_like(previous, .1))
+    step = model.act(frame)
+    assert isinstance(step, ActorStep) and step.auxiliary is None
+    torch.testing.assert_close(step.control, nominal + .25 * torch.tensor([[-.2], [.1]]))
+    torch.testing.assert_close(step.memory, torch.full_like(previous, .1))
 
-    next_action, next_targets, _ = model.act(frame._replace(previous_action=memory))
-    prev_grad, curr_grad = torch.autograd.grad(next_targets.sum(), (action, next_action))
-    torch.testing.assert_close(prev_grad, .25 * delay.expand_as(action))
-    torch.testing.assert_close(curr_grad, .25 * (~delay).expand_as(action))
+    next_step = model.act(frame._replace(previous_action=step.memory))
+    prev_grad, curr_grad = torch.autograd.grad(next_step.control.sum(), (step.action, next_step.action))
+    torch.testing.assert_close(prev_grad, .25 * delay.expand_as(step.action))
+    torch.testing.assert_close(curr_grad, .25 * (~delay).expand_as(step.action))
 
     model.actor.eval()
-    torch.testing.assert_close(model.act(frame)[1], nominal + .25 * action)
+    torch.testing.assert_close(model.act(frame).control, nominal + .25 * step.action)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA graph replay")
-def test_actor_adam_and_muon_follow_lr_after_capture():
-    cfg = OmegaConf.load(PACKAGE / "configs/g1.yaml")
-    model = G1Model(cfg.model, _environment(), heightmap=None).cuda()
-    optimizers, lr = build_optimizers(model, cfg.train)
+def test_actor_adam_and_muon_follow_lr_after_capture(g1_cfg):
+    env = _environment()
+    model = G1Model(g1_cfg.model, env, _scene(), load_tree(env)).cuda()
+    optimizers, lr = build_optimizers(model, g1_cfg.train.lr, (model.actor.network,))
     adam, muon = optimizers["actor"]
     eager = deepcopy(model.actor)
     reference, eager_lr = build_optimizers(
-        SimpleNamespace(actor=eager, wm=model.wm, critic=model.critic, bf16=model.bf16), cfg.train,
+        SimpleNamespace(actor=eager, wm=model.wm, critic=model.critic, bf16=model.bf16), g1_cfg.train.lr, (eager.network,),
     )
     grads = TensorDict({k: torch.randn_like(p) for k, p in model.actor.named_parameters()}, [], device="cuda")
 
@@ -257,21 +268,16 @@ def test_actor_adam_and_muon_follow_lr_after_capture():
         torch.testing.assert_close(model.actor.state_dict(), eager.state_dict(), atol=1e-7, rtol=1e-6)
 
 
-def test_imagination_and_replay_use_the_same_control_and_dynamics():
+def test_imagination_and_replay_use_the_same_control_and_dynamics(g1_cfg):
     torch.manual_seed(27)
-    cfg = OmegaConf.load(PACKAGE / "configs/g1.yaml")
     env = _environment()
 
-    def ramp(pose, scene_id, offsets):
-        x = pose[..., 0, None, None] + offsets[..., 0]
-        return .1 * x - pose[..., 2, None, None], torch.ones_like(x, dtype=torch.bool)
-
-    model = G1Model(cfg.model, env, SimpleNamespace(scan=ramp))
+    model = G1Model(g1_cfg.model, env, _scene(), load_tree(env))
     model.actor.eval()
     with torch.no_grad():
         model.actor.network[-1].bias[0] = 1.
-    reward, v_max = bind_reward(env, cfg.train.policy.gamma)
-    algo = SuperMimic(model, reward, {}, horizon=2, wm_loss=instantiate(cfg.wm_loss), v_max=v_max)
+    reward, v_max = bind_reward(env, g1_cfg.train.policy.gamma)
+    algo = SuperMimic(model, reward, {}, horizon=2, wm_loss=instantiate(g1_cfg.wm_loss), v_max=v_max)
 
     state = torch.zeros(2, 71)
     state[:, 2], state[:, 6] = .8, 1.
@@ -283,9 +289,11 @@ def test_imagination_and_replay_use_the_same_control_and_dynamics():
     context = physics._replace(reference=ref, default_joint_pos=q)
     start = context._replace(aligned_reference=(ref.body_pos_w, ref.body_quat_w))
 
-    # World X changes the ramp height but must not backpropagate through either scan.
+    # The policy sees the step, but its scan is detached from the root pose.
     probe = state.clone().requires_grad_()
     observed = model.observe(probe, q, context)
+    scan = observed.obs_v[:, 93:382].reshape(2, 17, 17)
+    torch.testing.assert_close(scan[:, 8, 10:12], torch.tensor([[.3, .1], [.3, .1]]))
     scan_grad = torch.autograd.grad(observed.obs_v[:, 93:382].sum(), probe)[0]
     assert not scan_grad.any()
     predicted, _ = model.transition(probe, q, physics)
@@ -324,8 +332,8 @@ def test_imagination_and_replay_use_the_same_control_and_dynamics():
         model.transition(state, controls[0, :, :1], physics)
 
 
-def test_world_model_loss_supervises_pose_and_joints_only():
-    loss = instantiate(OmegaConf.load(PACKAGE / "configs/g1.yaml").wm_loss)
+def test_world_model_loss_supervises_pose_and_joints_only(g1_cfg):
+    loss = instantiate(g1_cfg.wm_loss)
     targets = torch.zeros(2, 3, 71)
     targets[..., 6] = 1.
     prediction = targets.clone()

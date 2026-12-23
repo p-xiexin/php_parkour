@@ -83,8 +83,15 @@ def yaw_angle(quat: Tensor) -> Tensor:
     return torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
-def rotate_xy(points: Tensor, yaw: Tensor) -> Tensor:
-    """Rotate [..., P, 2] local points by yaw [...]."""
-    x, y = points.unbind(-1)
-    c, s = yaw.cos()[..., None], yaw.sin()[..., None]
-    return torch.stack((c * x - s * y, s * x + c * y), -1)
+def align_reference(body_pos_w: Tensor, body_quat_w: Tensor, anchor_id: int, anchor_pos_w: Tensor,
+                    delta_yaw: Tensor) -> tuple[Tensor, Tensor]:
+    """Align a reference to the anchor XY while rotating all body offsets by the relative yaw."""
+    p_ref_w = body_pos_w[..., anchor_id, :]
+    half_yaw = delta_yaw / 2
+    zero = torch.zeros_like(half_yaw)
+    alignment = torch.stack((zero, zero, half_yaw.sin(), half_yaw.cos()), -1).unsqueeze(-2)
+
+    # Match the anchor's horizontal position and heading while retaining the reference height.
+    origin = torch.cat((anchor_pos_w[..., :2], p_ref_w[..., 2:]), -1)
+    offsets = body_pos_w - p_ref_w.unsqueeze(-2)
+    return origin.unsqueeze(-2) + quat_apply(alignment, offsets), quat_mul(alignment, body_quat_w)

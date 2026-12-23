@@ -5,19 +5,9 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from ..geom import HeightMap
-from ..geom.rotations import quat_apply, quat_inverse, quat_mul, quat_to_matrix
-
-
-class Reference(NamedTuple):
-    """One motion frame. All body tensors follow the same tracked order as FK."""
-
-    joint_pos: Tensor
-    joint_vel: Tensor
-    body_pos_w: Tensor
-    body_quat_w: Tensor
-    body_lin_vel_w: Tensor
-    body_ang_vel_w: Tensor
+from ...g1.sampler import Reference
+from ...geom.raycast import scan_terrain
+from ...geom.rotations import quat_apply, quat_inverse, quat_mul, quat_to_matrix
 
 
 class Context(NamedTuple):
@@ -44,17 +34,6 @@ class Frame(NamedTuple):
     context: Context
 
 
-def canonical_state(state: Tensor) -> Tensor:
-    """Remove global XY and heading from the dynamics input."""
-    quat_b_w = quat_inverse(state[..., 3:7])
-    gravity_w = torch.zeros_like(state[..., :3])
-    gravity_w[..., 2] = -1.
-    gravity_b = quat_apply(quat_b_w, gravity_w)
-    v_b = quat_apply(quat_b_w, state[..., 7:10])
-    omega_b = quat_apply(quat_b_w, state[..., 10:13])
-    return torch.cat((state[..., 2:3], gravity_b, v_b, omega_b, state[..., 13:]), -1)
-
-
 def scan_grids() -> tuple[Tensor, Tensor]:
     """Local XY offsets for the dynamics CNN and the PHP Actor, with X varying fastest."""
 
@@ -66,20 +45,22 @@ def scan_grids() -> tuple[Tensor, Tensor]:
     return grid(15, 23, .05), grid(17, 17, .10)
 
 
-def _mesh_pose(state: Tensor, env_origin: Tensor) -> Tensor:
-    # WBT shifts each environment relative to the shared terrain mesh.
+def _scene_pose(state: Tensor, env_origin: Tensor) -> Tensor:
+    # WBT shifts each environment relative to the shared scene.
     return torch.cat((state[..., :3] - env_origin, state[..., 3:7]), -1)
 
 
-def terrain_patch(state: Tensor, env_origin: Tensor, scene_id: Tensor, heightmap: HeightMap, offsets: Tensor) -> Tensor:
+def terrain_patch(state: Tensor, env_origin: Tensor, scene_id: Tensor, boxes: Tensor,
+                  bounds: Tensor, offsets: Tensor) -> Tensor:
     """Dynamics input [..., 2, 15, 23] with ground-minus-pelvis height and validity."""
-    h, valid = heightmap.scan(_mesh_pose(state, env_origin), scene_id, offsets)
+    h, valid = scan_terrain(_scene_pose(state, env_origin), scene_id, offsets, boxes, bounds)
     return torch.stack((h, valid.to(h.dtype)), -3)
 
 
-def height_scan(state: Tensor, env_origin: Tensor, scene_id: Tensor, heightmap: HeightMap, offsets: Tensor) -> Tensor:
+def height_scan(state: Tensor, env_origin: Tensor, scene_id: Tensor, boxes: Tensor,
+                bounds: Tensor, offsets: Tensor) -> Tensor:
     """Actor input [..., 289] in PHP order. Missing samples use the clipped observation floor."""
-    h, valid = heightmap.scan(_mesh_pose(state, env_origin), scene_id, offsets)
+    h, valid = scan_terrain(_scene_pose(state, env_origin), scene_id, offsets, boxes, bounds)
     return torch.where(valid, -h - .5, -100.).flatten(-2)
 
 

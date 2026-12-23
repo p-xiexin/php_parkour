@@ -2,7 +2,26 @@
 
 import torch
 
-from supermimic.model import Actor, Critic, WorldModel
+from supermimic.models.mimic.networks import Actor, Critic, WorldModel
+from supermimic.models.norm import RunningNorm
+
+
+def test_running_norm_resumes_with_unequal_batches_and_a_constant_channel():
+    samples = torch.tensor([[2., 3.], [-2., 3.], [6., 3.], [2., 3.], [7., 3.]])
+    norm = RunningNorm(2)
+    norm.update(samples[:4].reshape(2, 2, 2))
+    restored = RunningNorm(2)
+    restored.load_state_dict(norm.state_dict())
+    restored.update(samples[4:])
+
+    restored.eval()
+    restored.update(samples)
+    assert restored.count == len(samples)
+    x = torch.tensor([[1., 4.]], requires_grad=True)
+    scale = samples.std(0, unbiased=False) + 1e-2
+    y = restored(x)
+    torch.testing.assert_close(y, (x - samples.mean(0)) / scale)
+    torch.testing.assert_close(torch.autograd.grad(y.sum(), x)[0], scale.reciprocal()[None])
 
 
 def test_teacher_outputs_preserve_time_and_batch_axes():

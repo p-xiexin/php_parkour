@@ -1,4 +1,4 @@
-"""SuperVisualMimic return sampling on WBT's variant-major motion timeline."""
+"""Return-based reset sampling on WBT's variant-major motion timeline."""
 
 import torch
 from holosoma.managers.command.terms.wbt import AdaptiveTimestepsSampler
@@ -16,14 +16,8 @@ class ReturnSampler(AdaptiveTimestepsSampler):
         self.frame_count = motion.time_step_total // self.num_variants
         super().__init__(self.frame_count, env.device, int(1 / env.dt))
 
-        # Match mjlab's global time bins. WBT reserves each clip's last frame for teleporting.
         self.num_bins = int(self.frame_count // (self.cfg.bin_seconds / env.dt)) + 1
-        self.valid_frames = (~motion.motion_ends[:self.frame_count]).nonzero().flatten()
-        bins = self.valid_frames * self.num_bins // self.frame_count
-        self.sizes = bins.bincount(minlength=self.num_bins)
-        self.offsets = self.sizes.cumsum(0) - self.sizes
-        if (self.sizes == 0).any():
-            raise ValueError("Each reset bin needs a non-terminal frame. Increase bin_seconds.")
+        self.valid_frames, self.offsets, self.sizes = self._reset_bins(motion.motion_ends[:self.frame_count])
 
         self.value = torch.full((self.num_bins,), v_max, device=env.device)
         self.count = torch.zeros_like(self.value)
@@ -36,6 +30,15 @@ class ReturnSampler(AdaptiveTimestepsSampler):
         self.terminated = torch.empty(shape, dtype=torch.bool, device=env.device)
         self.clip_end = torch.empty_like(self.terminated)
         self.timeout = torch.empty_like(self.terminated)
+
+    def _reset_bins(self, ends: torch.Tensor):
+        # WBT reserves the final frame of each clip for teleporting.
+        frames = (~ends).nonzero().flatten()
+        bins = frames * self.num_bins // self.frame_count
+        sizes = bins.bincount(minlength=self.num_bins)
+        if (sizes == 0).any():
+            raise ValueError("Each reset bin needs a non-terminal frame. Increase bin_seconds.")
+        return frames, sizes.cumsum(0) - sizes, sizes
 
     def init_buffers(self):
         # WBT resets the simulator on resume. Only the incomplete rollout is discarded.
@@ -76,7 +79,7 @@ class ReturnSampler(AdaptiveTimestepsSampler):
     def _update(self):
         # Bootstrap failures from zero, clip ends from mean V, and timeouts/window ends from next V.
         done = self.terminated | self.clip_end | self.timeout
-        next_bins = (self.frames + 1) * self.num_bins // self.frame_count
+        next_bins = (self.frames + 1).clamp_max(self.frame_count - 1) * self.num_bins // self.frame_count
         bootstrap = torch.where(self.clip_end, self.value.mean(), self.value[next_bins])
         bootstrap.masked_fill_(self.terminated, 0.)
         returns = torch.empty_like(self.rewards)
@@ -120,3 +123,13 @@ class ReturnSampler(AdaptiveTimestepsSampler):
             tensor.copy_(state[name])
         self._refresh_probabilities(accumulate=False)
         self.init_buffers()
+
+
+class PHP5ReturnSampler(ReturnSampler):
+    """Use mjlab's frame boundaries while sharing return statistics across terrain variants."""
+
+    def _reset_bins(self, ends: torch.Tensor):
+        # Sample on [0, T-2), then back off clip ends by one frame (SuperVisualMimic, App. A.3).
+        edges = torch.arange(self.num_bins + 1, device=self.device) * (self.frame_count - 2) // self.num_bins
+        frames = torch.arange(self.frame_count, device=self.device) - ends.long()
+        return frames, edges[:-1], edges.diff().clamp_min(1)

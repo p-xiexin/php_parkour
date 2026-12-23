@@ -1,17 +1,24 @@
+defaults:
+  - common
+  - _self_
+
 run_name: ${now:%Y%m%d_%H%M%S}_g1-mimic-1gpu
-output: ${hydra:runtime.cwd}/work/supermimic/${run_name}
+task:
+  _target_:
+    supermimic.g1.env.build_experiment
+trainer:
+  _target_:
+    supermimic.trainers.mimic.MimicTrainer
+
+evaluation:
+  task:
+    wbt_actor: true
+  policy:
+    _target_:
+      supermimic.models.mimic.model.teacher_policy
 
 holosoma:
   preset: g1_wbt_terrain_ref_noscale
-  registry: >-
-    file://${oc.env:HOME}/.cache/php-parkour/motions-locomotion,
-    file://${oc.env:HOME}/.cache/php-parkour/motions-low-step,
-    file://${oc.env:HOME}/.cache/php-parkour/motions-high-step,
-    file://${oc.env:HOME}/.cache/php-parkour/motions-low-climb-76,
-    file://${oc.env:HOME}/.cache/php-parkour/motions-high-climb-76
-  num_envs: 4096
-  num_variants: 8  # Train on variants 0-7, reserve 8 and 9 for evaluation.
-  headless: true
   push_interval_s: [1.0, 2.0]
   reward_sigmas:
     motion_relative_body_position_error_exp: 0.06
@@ -24,67 +31,29 @@ holosoma:
 model:
   actor:
     _target_:
-      supermimic.model.Actor
+      supermimic.models.mimic.networks.Actor
   critic:
     _target_:
-      supermimic.model.Critic
+      supermimic.models.mimic.networks.Critic
   world_model:
     _target_:
-      supermimic.model.WorldModel
+      supermimic.models.mimic.networks.WorldModel
   bf16: true
 
 train:
-  seed: 42
   iterations: 32000
-  replay_capacity: 1000
   prefill_steps: 64
   wm_only_iterations: 500
   world_updates_per_iteration: 10
   utd: 0.4
-  lr: 0.0002
-  compile: true
   cuda_graph: false
-  reset_sampling:
-    bin_seconds: 0.2
-    horizon: 20
-    memory: 256
-    steepness: 25.0
-    explore: 0.5
-    keep: 0.1
   world_model:
-    batch_size: 2048
-    horizon: 8
+    horizon: 8  # Eight transitions with explicit pre-reset targets.
   policy:
-    batch_size: 4096
-    horizon: 32
     action_delay_prob: 0.5
     lr_min: 0.00005
     lr_decay_steps: 25000
     ema_decay: 0.995
-    gamma: 0.99
-    lam: 0.95
-    critic_epochs: 5
-    critic_mini_batches: 4
-  save_every: 1000
-  resume: null
-  init_from: null
-
-wm_loss:
-  _target_:
-    supermimic.g1.loss.world_model_loss
-  _partial_: true
-  root_position_scale: 0.01
-  root_orientation_scale: 0.02
-  joint_position_scale: 0.1
-  joint_velocity_scale: 3.14
 
 log:
   every: 50
-  online: true
-  project: php-supermimic
-
-hydra:
-  run:
-    dir: ${output}/hydra
-  job:
-    chdir: false

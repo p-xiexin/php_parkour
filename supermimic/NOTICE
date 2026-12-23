@@ -9,10 +9,36 @@ SuperMimic learner utilities. See ../thirdparty/supermimic/LICENSE for Apache-2.
 Repository: https://github.com/HybridRobotics/supermimic
 Commit: abc124c1bd5976341034668af3d12c087f2f1f55
 
-Return-based reset sampling
-----------------------------
+SuperVisualMimic
+----------------
+Copyright 2026 The SuperVisualMimic Authors
+https://github.com/SuperVisualMimic/SuperVisualMimic
+Commit: 1ca8cf03aa6639be8a322f21e154ce7a111e4019
+Licensed under the Apache License, Version 2.0 (see ../thirdparty/supervisualmimic/LICENSE).
+SuperVisualMimic derives from SuperMimic, Copyright 2026 The SuperMimic Authors.
+
+models/visual/networks.py, models/visual/observation.py and models/visual/loss.py
+adapt the dual encoder, reference window, delayed sensor history and latent
+supervision from models.py, representations.py, tasks/sensing.py and
+learners/policy_learner.py.
+geom/raycast.py adapts the camera, capsule fitting and noise in terrain/depth.py,
+terrain/body_shape.py and terrain/depth_noise.py to Warp. g1/body.py holds the
+resulting 29 visual capsules and the 48 collision probes of the released mjlab G1.
+geom/probes.py follows terrain/boxes.py, and models/visual/model.py computes
+the probe features from terrain/features.py. The visual model, reward and
+sampling code in models/visual/, PHP5 task and scene in g1/php5.py and
+g1/scene.py, and training loop in trainers/visual.py and trainers/base.py
+adapt the corresponding upstream implementations to Holosoma. For the
+evaluation code used by evaluate.py, see ../thirdparty/supervisualmimic/NOTICE.
+G1 source: HybridRobotics/mjlab_research, dd51a9fcc98791a2f0b018b3c7f71a3eefd5ecdd.
+The depth noise model originates from Perceptive Humanoid Parkour (PHP),
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+Licensed under the Apache License, Version 2.0.
+
 g1/reset.py adapts the SuperVisualMimic return distribution to WBT's
-variant-major timeline and excludes WBT clip-end markers when drawing frames.
+variant-major timeline. The single-frame teacher excludes WBT clip-end markers.
+PHP5ReturnSampler in g1/reset.py uses mjlab's integer bin edges and backs off one
+frame at clip ends.
 https://github.com/SuperVisualMimic/SuperVisualMimic/blob/main/src/supervisualmimic/runners/reset_sampling.py
 The time bins follow mjlab_research's tracking command.
 https://github.com/HybridRobotics/mjlab_research/blob/dd51a9fcc98791a2f0b018b3c7f71a3eefd5ecdd/src/mjlab/tasks/tracking/mdp/commands.py
@@ -23,8 +49,8 @@ Repository: https://github.com/mode1223345/SuperMimic-perceptive
 Commit: 3d38bacbaf5bee7e782bdada6a6da678264d0bfa
 Sources: supermimic/Heightmap.py and supermimic/networks.py.
 The local yaw-aligned, two-channel heightmap and 32-value CNN follow this design.
-The G1 observation grids share one heightmap rasterized at initialization.
-Only the world model uses the CNN.
+The G1 observation grids now sample the same analytic box surfaces as the depth camera.
+Only the world model uses this terrain CNN.
 
 MIT License
 Copyright (c) 2026 ETH Zurich, Chong Zhang

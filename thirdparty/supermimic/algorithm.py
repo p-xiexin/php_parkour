@@ -1,6 +1,6 @@
 """SuperMimic updates on caller-sampled windows and imagination starts.
 
-Local changes support split optimizers and reporting loss components.
+Local changes support split optimizers, loss components and per-step actor supervision.
 """
 
 from collections import defaultdict
@@ -23,6 +23,7 @@ class Imagination(NamedTuple):
     dones: Tensor
     obs_v: Tensor
     terminal_obs: Tensor
+    auxiliary: Tensor | None = None
 
 
 def _context_at(context, t):
@@ -52,7 +53,8 @@ class SuperMimic:
 
     feedback(frame, action, next_frame) returns reward and termination probability
     per sample. Each of world_model, actor and critic takes one optimizer or
-    a sequence over disjoint parameters. Losses return a scalar or (total, terms).
+    a sequence over disjoint parameters. actor_loss(J, auxiliary) receives the
+    time-major auxiliary tensor or None. Losses return a scalar or (total, terms).
     """
 
     def __init__(
@@ -70,6 +72,7 @@ class SuperMimic:
         critic_loss: Callable = nn.functional.mse_loss,
         critic_epochs: int = 1,
         critic_mini_batches: int = 1,
+        reshuffle_critic: bool = True,
         max_grad_norm: float = 1.0,
         actor_clip_value: float | None = 0.1,
         compile: bool = False,
@@ -86,6 +89,7 @@ class SuperMimic:
         self.critic_loss = critic_loss
         self.critic_epochs = critic_epochs
         self.critic_mini_batches = critic_mini_batches
+        self.reshuffle_critic = reshuffle_critic
         self.max_grad_norm = max_grad_norm
         self.actor_clip_value = actor_clip_value
         if compile:
@@ -112,30 +116,32 @@ class SuperMimic:
         return {"Loss/Dynamics": loss, "Grad/WorldModel": norm, **terms}
 
     def _step(self, state, frame, context, next_context):
-        action, control, memory = self.model.act(frame)
-        state, _ = self.model.transition(state, control, context)
-        next_frame = self.model.observe(state, memory, next_context)
-        reward, done = self.feedback(frame, action, next_frame)
-        return state, next_frame, reward, done
+        output = self.model.act(frame)
+        state, _ = self.model.transition(state, output.control, context)
+        next_frame = self.model.observe(state, output.memory, next_context)
+        reward, done = self.feedback(frame, output.action, next_frame)
+        return state, next_frame, reward, done, output.auxiliary
 
     def imagine(self, batch: PolicyBatch) -> Imagination:
         """Observe each state once, reusing the next frame as the next policy input."""
         state = batch.initial_state
         context = _context_at(batch.context, 0)
         frame = self.model.observe(state, batch.initial_memory, context)
-        rewards, dones, observations = [], [], []
+        rewards, dones, observations, auxiliary = [], [], [], []
         for t in range(self.horizon):
             observations.append(frame.obs_v.detach())
             next_context = _context_at(batch.context, t + 1)
-            state, frame, reward, done = self._step(state, frame, context, next_context)
+            state, frame, reward, done, aux = self._step(state, frame, context, next_context)
             rewards.append(reward)
             dones.append(done)
+            auxiliary.append(aux)
             context = next_context
         return Imagination(
             torch.stack(rewards),
             torch.stack(dones),
             torch.stack(observations),
             frame.obs_v,
+            None if all(item is None for item in auxiliary) else torch.stack(auxiliary),
         )
 
     def returns(
@@ -157,7 +163,7 @@ class SuperMimic:
         dones = dones.reshape(H, B).float()
         values = values.reshape(H + 1, B).float()
 
-        # Discount future returns only after this reward (SuperMimic, Sec. 3.3, Eq. (2)).
+        # Discount only after this reward (SuperMimic, Sec. 3.3, Eq. (2); SuperVisualMimic, Sec. 3.3, Eq. (6)).
         J = values[-1]
         if self.v_max is not None:
             J = J.clamp(max=self.v_max)
@@ -179,16 +185,16 @@ class SuperMimic:
     def _update_actor(self, batch):
         # Keep weights frozen through backward, including activation recomputation.
         with frozen(self.model.wm, self.model.critic):
-            rewards, dones, obs_v, terminal_obs = self.imagine(batch)
+            trajectory = self.imagine(batch)
             with torch.no_grad():
-                values = self.model.evaluate(obs_v)
-            terminal_value = self.model.evaluate(terminal_obs)
+                values = self.model.evaluate(trajectory.obs_v)
+            terminal_value = self.model.evaluate(trajectory.terminal_obs)
             J, targets = self.returns(
-                rewards, dones, torch.cat((values, terminal_value.unsqueeze(0)))
+                trajectory.rewards, trajectory.dones, torch.cat((values, terminal_value.unsqueeze(0)))
             )
             loss, norm, terms = _optimize(
                 self.optimizers["actor"],
-                self.actor_loss(J),
+                self.actor_loss(J, trajectory.auxiliary),
                 self.max_grad_norm,
                 self.actor_clip_value,
             )
@@ -198,7 +204,7 @@ class SuperMimic:
             "Imagine/return": J.detach().mean(),
             **terms,
         }
-        return metrics, obs_v, targets
+        return metrics, trajectory.obs_v, targets
 
     def _update_critic(self, obs_v, targets):
         # Refit the same detached lambda returns over all epochs (SuperMimic, Sec. 3.3, Eq. (3)).
@@ -207,8 +213,9 @@ class SuperMimic:
         count = len(targets)
         num_batches = min(self.critic_mini_batches, count)
         losses, norms = defaultdict(list), []
-        for _ in range(self.critic_epochs):
-            order = torch.randperm(count, device=targets.device)
+        for epoch in range(self.critic_epochs):
+            if epoch == 0 or self.reshuffle_critic:
+                order = torch.randperm(count, device=targets.device)
             for ids in order.tensor_split(num_batches):
                 target = targets[ids]
                 prediction = self.model.evaluate(inputs[ids]).reshape_as(target)

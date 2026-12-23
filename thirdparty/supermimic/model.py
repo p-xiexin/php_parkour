@@ -26,6 +26,18 @@ class PolicyBatch(NamedTuple):
     context: Any = None
 
 
+class ActorStep(NamedTuple):
+    """Feedback reads action, dynamics reads control, and the next observation reads memory.
+
+    Supply a tensor at every step for auxiliary supervision, or None throughout.
+    """
+
+    action: Tensor
+    control: Any
+    memory: Any = None
+    auxiliary: Tensor | None = None
+
+
 class MimicModel(nn.Module, ABC):
     """Compose independent networks. The project owns the state, memory and frame types."""
 
@@ -39,10 +51,10 @@ class MimicModel(nn.Module, ABC):
     def observe(self, state, memory, context):
         """Build one frame with a stackable obs_v and any features needed by act and feedback."""
 
-    def act(self, frame):
-        """Return raw action, applied control and next memory. Override for recurrent policies or scaling."""
+    def act(self, frame) -> ActorStep:
+        """Use the raw action as the control for a memoryless policy."""
         action = self.actor(frame.obs_pi)
-        return action, action, None
+        return ActorStep(action, action)
 
     @abstractmethod
     def transition(self, state, control, context):

@@ -1,0 +1,55 @@
+defaults:
+  - common
+  - _self_
+
+run_name: ${now:%Y%m%d_%H%M%S}_g1-visual-1gpu
+task:
+  _target_:
+    supermimic.g1.php5.build_experiment
+trainer:
+  _target_:
+    supermimic.trainers.visual.VisualMimicTrainer
+
+evaluation:
+  policy:
+    _target_:
+      supermimic.models.visual.model.depth_policy
+    sensors: ${model.visual}
+
+holosoma:
+  preset: g1_wbt_terrain_ref_pelvis
+
+model:
+  visual:
+    tracker_share: 0.5
+    depth_lag: [3, 4]
+  actor:
+    _target_:
+      supermimic.models.visual.networks.VisualActor
+  critic:
+    _target_:
+      supermimic.models.visual.networks.VisualCritic
+  world_model:
+    _target_:
+      supermimic.models.visual.networks.VisualWorldModel
+
+train:
+  iterations: 20001  # PHP5 steps 0 through 20000.
+  replay_ratio: 16
+  cuda_graph: true
+  world_model:
+    num_batches: 10
+    horizon: 8  # Recorded frames, including the initial state.
+  policy:
+    noise: 0.1
+  snapshot_interval: 2500
+
+actor_loss:
+  _target_:
+    supermimic.models.visual.loss.visual_policy_loss
+  _partial_: true
+  weight: 0.1
+  tracker_share: ${model.visual.tracker_share}
+
+log:
+  every: 10

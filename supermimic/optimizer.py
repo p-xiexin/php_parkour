@@ -51,15 +51,14 @@ class Muon(torch.optim.Optimizer):
                     p.add_(update, alpha=-lr * scale)
 
 
-def build_optimizers(model, train):
-    """Return optimizer pairs and the device learning rate shared by Actor Adam and Muon."""
-    lr = train.lr
-    if train.policy.lr_decay_steps <= 0 or not 0 <= train.policy.lr_min <= lr:
-        raise ValueError("Actor decay needs positive lr_decay_steps and 0 <= lr_min <= train.lr")
+def build_optimizers(model, lr, actor_mlps, *, wm_muon_dtype=torch.bfloat16):
+    """Each actor specifies which MLPs contribute their interior layers to Muon."""
 
-    def split(module, mlp, rate=lr, beta2=.999, dtype=torch.bfloat16):
-        # Only interior MLP weights go to Muon. The terrain CNN stays on Adam.
-        hidden = [layer.weight for layer in mlp if isinstance(layer, nn.Linear)][1:-1]
+    def split(module, *mlps, rate=lr, beta2=.999, dtype=torch.bfloat16):
+        # Each MLP has its own input and output layers. CNNs and projections stay on Adam.
+        hidden = []
+        for mlp in mlps:
+            hidden.extend([layer.weight for layer in mlp if isinstance(layer, nn.Linear)][1:-1])
         matrices = set(hidden)
         params = [p for p in module.parameters() if p not in matrices]
         cuda = params[0].is_cuda
@@ -68,8 +67,8 @@ def build_optimizers(model, train):
 
     actor_lr = next(model.actor.parameters()).new_tensor(lr, dtype=torch.float32)
     optimizers = {
-        "world_model": split(model.wm, model.wm.dynamics, dtype=torch.bfloat16 if model.bf16 else torch.float32),
-        "actor": split(model.actor, model.actor.network, rate=actor_lr, beta2=.95),
+        "world_model": split(model.wm, model.wm.dynamics, dtype=wm_muon_dtype),
+        "actor": split(model.actor, *actor_mlps, rate=actor_lr, beta2=.95),
         "critic": split(model.critic, model.critic.network),
     }
     return optimizers, actor_lr

@@ -28,8 +28,9 @@ class Feature(NamedTuple):
 
 
 class ReplayBuffer:
-    """Store [time, env] transitions. Only terminated and truncated define boundaries.
+    """Store [time, env] transitions. Each sample call can name a boolean end field.
 
+    With no boundary key, terminated or truncated ends a segment after that transition.
     A sampler(storage, candidates, batch_size) returns [B] row indices or None if all are filtered out.
     Read candidate values with storage[key][candidates] in time-major order.
     """
@@ -42,14 +43,11 @@ class ReplayBuffer:
         features: Mapping[NestedKey, Feature],
         device="cpu",
     ):
-        for key in ("terminated", "truncated"):
-            if features[key] != Feature((), torch.bool):
-                raise ValueError(f"{key} must be a scalar boolean per environment")
-
         self.capacity = capacity
         self.num_envs = num_envs
         self.device = device
         self._keys = tuple(features)
+        self._gaps = None
         self.storage = TensorDict(
             {
                 name: torch.empty(
@@ -70,8 +68,21 @@ class ReplayBuffer:
     def insert(self, transition: TensorDict) -> None:
         """Copy declared fields from [N] environments. Missing fields raise before writing."""
         fields = transition.select(*self._keys)
-        self.storage.copy_at_(fields, self.step % self.capacity)
+        slot = self.step % self.capacity
+        self.storage.copy_at_(fields, slot)
+        if self._gaps is not None:
+            self._gaps[slot].zero_()
         self.step += 1
+
+    def _ended(self, boundary, idx):
+        """Read only the requested rows and include external collection gaps."""
+        if boundary is None:
+            ended = self.storage["terminated"][idx] | self.storage["truncated"][idx]
+        else:
+            ended = self.storage[boundary][idx]
+        if ended.ndim != 2 or ended.dtype != torch.bool:
+            raise ValueError("Replay boundaries must be scalar booleans per environment")
+        return ended if self._gaps is None else ended | self._gaps[idx]
 
     def _sample_indices(self, candidates, batch_size, sampler):
         """Map the sampler's row selection to storage coordinates."""
@@ -88,19 +99,28 @@ class ReplayBuffer:
         batch_size: int,
         horizon: int,
         *,
+        boundary: NestedKey | None = None,
         keys=None,
         sampler: Sampler = uniform_sampler,
+        env_first: bool = False,
     ) -> TensorDict | None:
-        """Draw [K,B] windows, uniformly by default. Return None if none fit."""
+        """Draw [K,B] windows, uniformly by default. Return None if none fit.
+
+        env_first groups candidates by environment for stratified samplers.
+        """
         size = min(self.step, self.capacity)
         if size < horizon:
             return None
 
-        # Only the last transition may end an episode (SuperMimic, Sec. 3.2).
+        # Only the last transition may end the segment (SuperMimic, Sec. 3.2).
         oldest = self.step - size
-        ended = self.storage["terminated"][:size] | self.storage["truncated"][:size]
+        ended = self._ended(boundary, slice(size))
         windows = ended.roll(-oldest, 0).unfold(0, horizon, 1)
-        offset, envs = (~windows[..., :-1].any(-1)).nonzero(as_tuple=True)
+        valid = ~windows[..., :-1].any(-1)
+        if env_first:
+            envs, offset = valid.T.nonzero(as_tuple=True)
+        else:
+            offset, envs = valid.nonzero(as_tuple=True)
         if not len(offset):
             return None
 
@@ -118,6 +138,7 @@ class ReplayBuffer:
         batch_size: int,
         history_length: int = 0,
         *,
+        boundary: NestedKey | None = None,
         keys=None,
         history_keys=None,
         sampler: Sampler = uniform_sampler,
@@ -125,7 +146,8 @@ class ReplayBuffer:
         """Return current transitions [B], history [L,B] and a padding mask [L,B].
 
         Return None when the buffer is empty or the sampler finds no eligible starts.
-        Positive lengths include the start. Zero returns None for history and mask.
+        The boundary limits history, never the choice of starts. Positive lengths
+        include the start. Zero returns None for history and mask.
         """
         size = min(self.step, self.capacity)
         if not size:
@@ -147,7 +169,7 @@ class ReplayBuffer:
         start = oldest + (slot - oldest) % self.capacity
         steps = start + torch.arange(1 - history_length, 1, device=self.device)[:, None]
         idx = steps.clamp_min(oldest) % self.capacity, env
-        ended = self.storage["terminated"][idx] | self.storage["truncated"][idx]
+        ended = self._ended(boundary, idx)
         # A terminal start still belongs to the episode that produced it.
         first = torch.where(ended & (steps < start), steps + 1, oldest).amax(0)
         fields = (
@@ -156,12 +178,16 @@ class ReplayBuffer:
         history = fields[steps.maximum(first) % self.capacity, env]
         return starts, history, steps < first
 
+    @torch.inference_mode(False)
     def truncate(self, mask: torch.Tensor | None = None) -> None:
-        """Cut open sequences before an external reset of all or selected environments."""
+        """Cut every sampling boundary after the last insert for all or selected environments."""
         if self.step == 0:
             return
-        last = self.storage[(self.step - 1) % self.capacity]
-        interrupted = ~last["terminated"]
-        if mask is not None:
-            interrupted &= mask.view_as(interrupted)
-        last["truncated"].logical_or_(interrupted)
+        # Sampling may select a new boundary key long after the interruption.
+        if self._gaps is None:
+            self._gaps = torch.zeros(self.storage.batch_size, dtype=torch.bool, device=self.device)
+        last = self._gaps[(self.step - 1) % self.capacity]
+        if mask is None:
+            last.fill_(True)
+        else:
+            last.logical_or_(mask.view_as(last))
